@@ -34,6 +34,29 @@ define Device/linksprite_a10-pcduino
 endef
 TARGET_DEVICES += linksprite_a10-pcduino
 
+define Device/nextthing_chip
+  DEVICE_VENDOR := NextThing
+  DEVICE_MODEL := C.H.I.P.
+  DEVICE_PACKAGES:=kmod-rtc-sunxi kmod-rtl8723bs rtl8723bs-firmware \
+	rtl8723bu-firmware wpad-basic-mbedtls
+  SOC := sun5i-r8
+  FILESYSTEMS := squashfs
+  KERNEL = kernel-bin | gzip | fit gzip $$(DTS_DIR)/$$(SUNXI_DTS).dtb | \
+	pad-to 4096k
+  KERNEL_SIZE := 32768k
+  KERNEL_INITRAMFS = kernel-bin | gzip | fit gzip $$(DTS_DIR)/$$(SUNXI_DTS).dtb
+  BLOCKSIZE := 2048k
+  PAGESIZE := 16384
+  IMAGES := factory.ubi sysupgrade.bin
+  IMAGE/factory.ubi := append-ubi
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+  ARTIFACTS := spl-nand.bin u-boot.img u-boot-with-spl.bin
+  ARTIFACT/spl-nand.bin := sunxi-nand-spl 16
+  ARTIFACT/u-boot.img := sunxi-bootloader u-boot.img | pad-to 4096k
+  ARTIFACT/u-boot-with-spl.bin := sunxi-bootloader u-boot-with-spl.bin
+endef
+TARGET_DEVICES += nextthing_chip
+
 define Device/olimex_a10-olinuxino-lime
   $(call Device/FitImageGzip)
   DEVICE_VENDOR := Olimex

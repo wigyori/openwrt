@@ -1,0 +1,77 @@
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Subject: [PATCH] ARM: dts: sun5i: chip: enable the NAND controller
+
+The C.H.I.P. boots from a 4 GiB Toshiba TC58TEG5DCLTA00 MLC NAND (4 MiB
+erase blocks, 16 KiB pages). Enable the controller the same way as on
+the C.H.I.P. Pro, and add the OpenWrt partition layout:
+
+  spl, spl-backup     boot ROM image (boot0) and its backup
+  uboot, uboot-backup U-Boot, loaded by the SPL from 0x800000/0xc00000
+  kernel              FIT image, read raw by U-Boot
+  ubi                 rest of the flash, in SLC mode (2 MiB PEBs) as UBI
+                      cannot cope with the paired pages of MLC NAND
+
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+--- a/arch/arm/boot/dts/allwinner/sun5i-r8-chip.dts
++++ b/arch/arm/boot/dts/allwinner/sun5i-r8-chip.dts
+@@ -163,6 +163,59 @@
+ 	status = "okay";
+ };
+ 
++&nfc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&nand_pins &nand_cs0_pin &nand_rb0_pin>;
++	status = "okay";
++
++	nand@0 {
++		reg = <0>;
++		allwinner,rb = <0>;
++		nand-ecc-mode = "hw";
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "spl";
++				reg = <0x0 0x400000>;
++				read-only;
++			};
++
++			partition@400000 {
++				label = "spl-backup";
++				reg = <0x400000 0x400000>;
++				read-only;
++			};
++
++			partition@800000 {
++				label = "uboot";
++				reg = <0x800000 0x400000>;
++				read-only;
++			};
++
++			partition@c00000 {
++				label = "uboot-backup";
++				reg = <0xc00000 0x400000>;
++				read-only;
++			};
++
++			partition@1000000 {
++				label = "kernel";
++				reg = <0x1000000 0x2000000>;
++			};
++
++			partition@3000000 {
++				label = "ubi";
++				reg = <0x3000000 0xfd000000>;
++				slc-mode;
++			};
++		};
++	};
++};
++
+ &ohci0 {
+ 	status = "okay";
+ };

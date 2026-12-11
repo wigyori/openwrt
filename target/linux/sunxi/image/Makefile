@@ -26,6 +26,19 @@ define Build/sunxi-sdcard
 	rm -f $@.boot
 endef
 
+define Build/sunxi-bootloader
+	cat $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-$(1) > $@
+endef
+
+# MLC NAND reads back unreliably from partly programmed eraseblocks, so
+# repeat the raw boot0 image (data + OOB) $(1) times to fill a whole block.
+define Build/sunxi-nand-spl
+	: > $@
+	for i in $$(seq $(1)); do \
+		cat $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-sunxi-spl-with-ecc.bin >> $@; \
+	done
+endef
+
 # why \x00\x00\x00\x00 for zImage-initramfs
 define Device/Default
   PROFILES := Default
