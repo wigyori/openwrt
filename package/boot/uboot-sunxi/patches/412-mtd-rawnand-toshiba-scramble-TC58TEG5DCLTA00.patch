@@ -1,0 +1,22 @@
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Subject: [PATCH] mtd: rawnand: toshiba: enable scrambling on TC58TEG5DCLTA00
+
+This MLC NAND, found on the NextThing C.H.I.P., needs its data scrambled.
+Linux sets NAND_NEED_SCRAMBLING for it in tc58teg5dclta00_init(). Without
+it the two use different on-flash formats and cannot read each other's pages.
+
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+--- a/drivers/mtd/nand/raw/nand_toshiba.c
++++ b/drivers/mtd/nand/raw/nand_toshiba.c
+@@ -70,6 +70,10 @@
+ 	if (nand_is_slc(chip))
+ 		chip->bbt_options |= NAND_BBT_SCAN2NDPAGE;
+ 
++	if (!strncmp("TC58TEG5DCLTA00", chip->jedec_params.model,
++		     sizeof("TC58TEG5DCLTA00") - 1))
++		chip->options |= NAND_NEED_SCRAMBLING;
++
+ 	return 0;
+ }
+ 
