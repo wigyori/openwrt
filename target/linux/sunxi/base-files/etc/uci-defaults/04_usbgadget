@@ -1,0 +1,14 @@
+. /lib/functions.sh
+
+[ -f /etc/config/usbgadget ] || exit 0
+[ -n "$(uci -q get usbgadget.@preset[0].UDC)" ] && exit 0
+
+case "$(board_name)" in
+nextthing,chip)
+	uci set usbgadget.@preset[0].name="ncm"
+	uci set usbgadget.@preset[0].UDC="musb-hdrc.1.auto"
+	uci commit usbgadget
+	;;
+esac
+
+exit 0
