@@ -38,7 +38,7 @@ define Device/nextthing_chip
   DEVICE_VENDOR := NextThing
   DEVICE_MODEL := C.H.I.P.
   DEVICE_PACKAGES:=kmod-rtc-sunxi kmod-rtl8723bs rtl8723bs-firmware \
-	rtl8723bu-firmware wpad-basic-mbedtls
+	rtl8723bu-firmware usbgadget-ncm wpad-basic-mbedtls
   SOC := sun5i-r8
   FILESYSTEMS := squashfs
   KERNEL = kernel-bin | gzip | fit gzip $$(DTS_DIR)/$$(SUNXI_DTS).dtb | \
