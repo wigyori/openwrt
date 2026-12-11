@@ -1,0 +1,26 @@
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Subject: [PATCH] sunxi: CHIP: enable NAND and boot from it
+
+Enable the NAND driver for the MLC NAND fitted to the C.H.I.P. (4 MiB
+erase blocks, 16 KiB pages, 1280 bytes of OOB), keep a second copy of
+U-Boot in the next block, and boot the FIT image stored raw in the
+"kernel" partition at 0x1000000. A FEL boot script still takes priority.
+
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+--- a/configs/CHIP_defconfig
++++ b/configs/CHIP_defconfig
+@@ -19,3 +19,13 @@
+ CONFIG_USB_EHCI_HCD=y
+ CONFIG_USB_OHCI_HCD=y
+ CONFIG_USB_MUSB_GADGET=y
++CONFIG_MTD=y
++CONFIG_DM_MTD=y
++CONFIG_MTD_RAW_NAND=y
++CONFIG_SYS_NAND_BLOCK_SIZE=0x400000
++CONFIG_SYS_NAND_PAGE_SIZE=0x4000
++CONFIG_SYS_NAND_OOBSIZE=0x500
++CONFIG_CMD_NAND_TORTURE=y
++CONFIG_SYS_NAND_U_BOOT_OFFS_REDUND=0xc00000
++CONFIG_SYS_BOOTM_LEN=0x1000000
++CONFIG_BOOTCOMMAND="run bootcmd_fel; nand read ${kernel_addr_r} 0x1000000 0x1000000 && bootm ${kernel_addr_r}"

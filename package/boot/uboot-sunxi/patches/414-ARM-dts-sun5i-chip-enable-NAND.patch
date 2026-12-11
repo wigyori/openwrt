@@ -1,0 +1,29 @@
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Subject: [PATCH] ARM: dts: sun5i: chip: enable the NAND controller
+
+The C.H.I.P. boots from raw NAND. Describe it the same way as on the
+C.H.I.P. Pro.
+
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+--- a/dts/upstream/src/arm/allwinner/sun5i-r8-chip.dts
++++ b/dts/upstream/src/arm/allwinner/sun5i-r8-chip.dts
+@@ -163,6 +163,18 @@
+ 	status = "okay";
+ };
+ 
++&nfc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&nand_pins &nand_cs0_pin &nand_rb0_pin>;
++	status = "okay";
++
++	nand@0 {
++		reg = <0>;
++		allwinner,rb = <0>;
++		nand-ecc-mode = "hw";
++	};
++};
++
+ &ohci0 {
+ 	status = "okay";
+ };

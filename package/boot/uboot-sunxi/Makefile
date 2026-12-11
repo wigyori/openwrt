@@ -107,6 +107,12 @@ define U-Boot/beelink_x2
   BUILD_DEVICES:=roofull_beelink-x2
 endef
 
+define U-Boot/CHIP
+  BUILD_SUBTARGET:=cortexa8
+  NAME:=NextThing C.H.I.P.
+  BUILD_DEVICES:=nextthing_chip
+endef
+
 define U-Boot/Cubieboard
   BUILD_SUBTARGET:=cortexa8
   NAME:=Cubieboard
@@ -478,6 +484,7 @@ UBOOT_TARGETS := \
 	Bananapi_M2_Ultra \
 	Bananapro \
 	beelink_x2 \
+	CHIP \
 	Cubieboard \
 	Cubieboard2 \
 	Cubietruck \
@@ -537,6 +544,12 @@ define Build/InstallDev
 	$(CP) $(PKG_BUILD_DIR)/$(UBOOT_IMAGE) $(STAGING_DIR_IMAGE)/$(BUILD_DEVICES)-u-boot-with-spl.bin
 	mkimage -C none -A arm -T script -d uEnv-$(UENV).txt \
 		$(STAGING_DIR_IMAGE)/$(BUILD_DEVICES)-boot.scr
+	if [ -f $(PKG_BUILD_DIR)/spl/sunxi-spl-with-ecc.bin ]; then \
+		$(CP) $(PKG_BUILD_DIR)/spl/sunxi-spl-with-ecc.bin \
+			$(STAGING_DIR_IMAGE)/$(BUILD_DEVICES)-sunxi-spl-with-ecc.bin; \
+		$(CP) $(PKG_BUILD_DIR)/u-boot.img \
+			$(STAGING_DIR_IMAGE)/$(BUILD_DEVICES)-u-boot.img; \
+	fi
 endef
 
 define Package/u-boot/install/default
