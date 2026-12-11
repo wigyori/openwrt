@@ -1,0 +1,53 @@
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Subject: [PATCH] mtd: rawnand: sunxi_spl: fix ECC detection with large pages
+
+nand_detect_ecc_config() compares the OOB space of a single ECC step
+(max_oobsize / nsectors) with the ECC bytes plus user data needed by a
+step. With a fixed user data length, nand_min_user_data_sz() returned the
+user data of all steps of the page instead.
+
+On large page NAND no ECC strength fits then: on the 16 KiB page MLC of
+the NextThing C.H.I.P. the SPL asks for 64 bytes of user data within a
+104 byte budget, detection fails at every page size and the SPL cannot
+load U-Boot ("Error: -5"). Use the per-step user data length.
+
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+--- a/drivers/mtd/nand/raw/sunxi_nand_spl.c
++++ b/drivers/mtd/nand/raw/sunxi_nand_spl.c
+@@ -378,15 +378,14 @@
+ 	return 0;
+ }
+ 
+-static int nand_min_user_data_sz(struct nfc_config *conf, int nsectors)
++static int nand_min_user_data_sz(struct nfc_config *conf)
+ {
+ 	const struct sunxi_nfc_caps *c = conf->caps;
+ 	int min_user_data_sz = 0;
+ 	int i;
+ 
+ 	if (!c->reg_user_data_len) {
+-		for (i = 0; i < nsectors; i++)
+-			min_user_data_sz += nand_user_data_sz(conf, i);
++		min_user_data_sz = nand_user_data_sz(conf, 0);
+ 	} else {
+ 		for (i = 0; i < c->nuser_data_tab; i++)
+ 			/* We want at least enough size for the BBM */
+@@ -456,12 +455,12 @@
+ 	max_ecc_bytes = max_oobsize / nsectors;
+ 
+ 	/*
+-	 * nand_min_user_data_sz() will return the total_user_data_sz in case
+-	 * of a fixed user data length, or the minimal usable user data size
+-	 * in case of variable data length (with at least enough space for the
+-	 * BBM.
++	 * max_ecc_bytes is the OOB space available to one ECC step, so compare
++	 * it with the user data stored per step: the fixed user data length,
++	 * or the minimal usable user data size in case of variable data length
++	 * (with at least enough space for the BBM).
+ 	 */
+-	total_user_data_sz = nand_min_user_data_sz(conf, nsectors);
++	total_user_data_sz = nand_min_user_data_sz(conf);
+ 
+ 	for (ecc_idx = 0; ecc_idx < ARRAY_SIZE(ecc_bytes); ecc_idx++) {
+ 		if (ecc_bytes[ecc_idx] + total_user_data_sz > max_ecc_bytes)
