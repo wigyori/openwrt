@@ -1,0 +1,87 @@
+From dca1a5b90d17314752e8295361bc4eb6a4537789 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 18:07:04 +0100
+Subject: [PATCH 2/14] crypto: ixp4xx - Map the skcipher source before the
+ destination
+
+For out-of-place requests ablk_perform() mapped the destination for
+DMA_FROM_DEVICE before mapping the source for DMA_TO_DEVICE. When both
+scatterlists describe the same memory, as in the self-tests' "in-place
+(two sglists)" case, mapping the destination invalidates the cache
+lines that still hold the source data, and the NPE reads stale input.
+
+Map the source first, so it is written back before the destination
+lines are invalidated.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 35 +++++++++++----------
+ 1 file changed, 19 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index a5c6559..ce6128b 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -1020,22 +1020,15 @@ static int ablk_perform(struct skcipher_request *req, int encrypt)
+ 		offset = req->cryptlen - ivsize;
+ 		scatterwalk_map_and_copy(req_ctx->iv, req->src, offset, ivsize, 0);
+ 	}
++	/*
++	 * Map the source before the destination: the two lists may cover
++	 * the same memory, and mapping the destination for the device
++	 * invalidates the cache lines that may still hold source data.
++	 */
++	req_ctx->dst = NULL;
+ 	if (req->src != req->dst) {
+-		struct buffer_desc dst_hook;
+-
+ 		crypt->mode |= NPE_OP_NOT_IN_PLACE;
+-		/* This was never tested by Intel
+-		 * for more than one dst buffer, I think. */
+-		req_ctx->dst = NULL;
+-		buf = chainup_buffers(dev, req->dst, nbytes, &dst_hook,
+-				      flags, DMA_FROM_DEVICE);
+-		req_ctx->dst = dst_hook.next;
+-		crypt->dst_buf = dst_hook.phys_next;
+-		if (!buf)
+-			goto free_buf_dest;
+ 		src_direction = DMA_TO_DEVICE;
+-	} else {
+-		req_ctx->dst = NULL;
+ 	}
+ 	req_ctx->src = NULL;
+ 	buf = chainup_buffers(dev, req->src, nbytes, &src_hook, flags,
+@@ -1045,16 +1038,26 @@ static int ablk_perform(struct skcipher_request *req, int encrypt)
+ 	if (!buf)
+ 		goto free_buf_src;
+ 
++	if (req->src != req->dst) {
++		struct buffer_desc dst_hook;
++
++		buf = chainup_buffers(dev, req->dst, nbytes, &dst_hook,
++				      flags, DMA_FROM_DEVICE);
++		req_ctx->dst = dst_hook.next;
++		crypt->dst_buf = dst_hook.phys_next;
++		if (!buf)
++			goto free_buf_dest;
++	}
++
+ 	crypt->ctl_flags |= CTL_FLAG_PERFORM_ABLK;
+ 	qmgr_put_entry(send_qid, crypt_virt2phys(crypt));
+ 	BUG_ON(qmgr_stat_overflow(send_qid));
+ 	return -EINPROGRESS;
+ 
++free_buf_dest:
++	free_buf_chain(dev, req_ctx->dst, crypt->dst_buf);
+ free_buf_src:
+ 	free_buf_chain(dev, req_ctx->src, crypt->src_buf);
+-free_buf_dest:
+-	if (req->src != req->dst)
+-		free_buf_chain(dev, req_ctx->dst, crypt->dst_buf);
+ 
+ 	crypt->ctl_flags = CTL_FLAG_UNUSED;
+ 	return -ENOMEM;
+-- 
+2.39.5
+

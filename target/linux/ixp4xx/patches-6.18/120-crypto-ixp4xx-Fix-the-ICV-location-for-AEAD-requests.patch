@@ -1,0 +1,91 @@
+From 52750bff4d2289d16b5b1c62aaa24b479b703eb5 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 12:12:59 +0100
+Subject: [PATCH 1/14] crypto: ixp4xx - Fix the ICV location for AEAD requests
+
+The ICV of an AEAD request follows the associated data and the payload:
+at offset assoclen + cryptlen on encryption, and at assoclen + cryptlen
+- authsize of the source on decryption. aead_perform() however only
+mapped assoclen + cryptlen bytes of the source and destination, and then
+pointed the NPE at the last authsize bytes of that mapping. On
+encryption the NPE therefore overwrote the end of the ciphertext with
+the ICV, and on decryption it compared against the end of the
+ciphertext. The real ICV location was never DMA mapped.
+
+The copy-out of a scattered ICV had the same problem, writing it at
+assoclen + cryptlen - authsize on encryption and reading it from offset
+cryptlen (without assoclen) on decryption.
+
+Map the ICV together with the data it follows, in the source when it
+carries one (decryption and in-place encryption) and in the destination
+on encryption, and use the correct offsets for the scattered case.
+
+Before this change every authenc() algorithm failed its self-test on
+test vector 0, and IPsec ESP packets produced by the NPE were rejected
+by peers.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index 5b90cf0..a5c6559 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -354,11 +354,12 @@ static void finish_scattered_hmac(struct crypt_ctl *crypt)
+ 	struct aead_ctx *req_ctx = aead_request_ctx(req);
+ 	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
+ 	int authsize = crypto_aead_authsize(tfm);
+-	int decryptlen = req->assoclen + req->cryptlen - authsize;
+ 
++	/* On encryption the ICV follows the associated data and ciphertext */
+ 	if (req_ctx->encrypt) {
+ 		scatterwalk_map_and_copy(req_ctx->hmac_virt, req->dst,
+-					 decryptlen, authsize, 1);
++					 req->assoclen + req->cryptlen,
++					 authsize, 1);
+ 	}
+ 	dma_pool_free(buffer_pool, req_ctx->hmac_virt, crypt->icv_rev_aes);
+ }
+@@ -1140,7 +1141,14 @@ static int aead_perform(struct aead_request *req, int encrypt,
+ 	BUG_ON(ivsize && !req->iv);
+ 	memcpy(crypt->iv, req->iv, ivsize);
+ 
+-	buf = chainup_buffers(dev, req->src, crypt->auth_len,
++	/*
++	 * The ICV follows the authenticated data. Map it as part of the
++	 * source when the source carries it: on decryption, and on in-place
++	 * encryption where the NPE writes it there.
++	 */
++	buf = chainup_buffers(dev, req->src,
++			      crypt->auth_len +
++			      (!encrypt || req->src == req->dst ? authsize : 0),
+ 			      &src_hook, flags, src_direction);
+ 	req_ctx->src = src_hook.next;
+ 	crypt->src_buf = src_hook.phys_next;
+@@ -1160,7 +1168,8 @@ static int aead_perform(struct aead_request *req, int encrypt,
+ 		crypt->mode |= NPE_OP_NOT_IN_PLACE;
+ 		src_direction = DMA_TO_DEVICE;
+ 
+-		buf = chainup_buffers(dev, req->dst, crypt->auth_len,
++		buf = chainup_buffers(dev, req->dst,
++				      crypt->auth_len + (encrypt ? authsize : 0),
+ 				      &dst_hook, flags, DMA_FROM_DEVICE);
+ 		req_ctx->dst = dst_hook.next;
+ 		crypt->dst_buf = dst_hook.phys_next;
+@@ -1186,7 +1195,9 @@ static int aead_perform(struct aead_request *req, int encrypt,
+ 		crypt->icv_rev_aes = dma;
+ 		if (!encrypt) {
+ 			scatterwalk_map_and_copy(req_ctx->hmac_virt,
+-						 req->src, cryptlen, authsize, 0);
++						 req->src,
++						 req->assoclen + cryptlen,
++						 authsize, 0);
+ 		}
+ 		req_ctx->encrypt = encrypt;
+ 	} else {
+-- 
+2.39.5
+

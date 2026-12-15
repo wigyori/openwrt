@@ -1,0 +1,89 @@
+From ff30061abb73f8b9d5458aab0512746a3c3f58e9 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 20:31:43 +0100
+Subject: [PATCH 13/14] crypto: ixp4xx - Leave ICV lengths the NPE cannot
+ produce to the fallback
+
+The NPE produces ICVs in whole 32-bit words, so setauthsize() rejected
+every other length with -EINVAL. authenc accepts any length up to the
+digest size, and the self-tests use such lengths.
+
+Accept them, and pass the requests of a transform with such a length to
+the software fallback.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 22 +++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index db093ac..3e03024 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -192,6 +192,7 @@ struct ixp_ctx {
+ 	struct completion completion;
+ 	struct crypto_skcipher *fallback_tfm;
+ 	struct crypto_aead *fallback_aead;
++	bool auth_fallback;
+ };
+ 
+ struct ixp_alg {
+@@ -1341,15 +1342,19 @@ out:
+ 
+ static int aead_setauthsize(struct crypto_aead *tfm, unsigned int authsize)
+ {
+-	int max = crypto_aead_maxauthsize(tfm) >> 2;
+-
++	struct ixp_ctx *ctx = crypto_aead_ctx(tfm);
+ 	int ret;
+ 
+-	if ((authsize >> 2) < 1 || (authsize >> 2) > max || (authsize & 3))
++	if (authsize > crypto_aead_maxauthsize(tfm))
+ 		return -EINVAL;
+ 	ret = crypto_aead_setauthsize(ctx_fallback(tfm), authsize);
+ 	if (ret)
+ 		return ret;
++
++	/* The NPE produces ICVs in whole 32-bit words only */
++	ctx->auth_fallback = !authsize || (authsize & 3);
++	if (ctx->auth_fallback)
++		return 0;
+ 	return aead_setup(tfm, authsize);
+ }
+ 
+@@ -1374,7 +1379,8 @@ static int aead_setkey(struct crypto_aead *tfm, const u8 *key,
+ 	ctx->enckey_len = keys.enckeylen;
+ 
+ 	memzero_explicit(&keys, sizeof(keys));
+-	return aead_setup(tfm, crypto_aead_authsize(tfm)) ?:
++	return (ctx->auth_fallback ? 0 :
++		aead_setup(tfm, crypto_aead_authsize(tfm))) ?:
+ 	       crypto_aead_setkey(ctx_fallback(tfm), key, keylen);
+ badkey:
+ 	memzero_explicit(&keys, sizeof(keys));
+@@ -1406,7 +1412,8 @@ static int des3_aead_setkey(struct crypto_aead *tfm, const u8 *key,
+ 	ctx->enckey_len = keys.enckeylen;
+ 
+ 	memzero_explicit(&keys, sizeof(keys));
+-	return aead_setup(tfm, crypto_aead_authsize(tfm)) ?:
++	return (ctx->auth_fallback ? 0 :
++		aead_setup(tfm, crypto_aead_authsize(tfm))) ?:
+ 	       crypto_aead_setkey(ctx_fallback(tfm), key, keylen);
+ badkey:
+ 	memzero_explicit(&keys, sizeof(keys));
+@@ -1419,7 +1426,10 @@ badkey:
+  */
+ static bool aead_need_fallback(struct aead_request *req)
+ {
+-	return sg_nents(req->src) > 1 || sg_nents(req->dst) > 1;
++	struct ixp_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
++
++	return ctx->auth_fallback ||
++	       sg_nents(req->src) > 1 || sg_nents(req->dst) > 1;
+ }
+ 
+ static int aead_do_fallback(struct aead_request *req, bool encrypt)
+-- 
+2.39.5
+

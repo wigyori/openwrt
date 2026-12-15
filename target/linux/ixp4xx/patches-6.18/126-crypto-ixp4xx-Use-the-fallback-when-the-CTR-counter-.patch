@@ -1,0 +1,54 @@
+From 3c8a0e8fddbe9b04296a602bc466e99b315b908e Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 18:37:57 +0100
+Subject: [PATCH 7/14] crypto: ixp4xx - Use the fallback when the CTR counter
+ wraps
+
+ctr(aes) gave a wrong result when the low 32 bits of the counter
+overflow within a request, as in the self-tests' vector starting from
+an all-ones IV: the NPE does not carry the increment into the upper
+part of the counter block.
+
+Detect requests that would wrap the low 32 bits and pass them to the
+software fallback.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index a952c20..d4b6975 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -16,6 +16,7 @@
+ #include <linux/gfp.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/unaligned.h>
+ 
+ #include <crypto/ctr.h>
+ #include <crypto/internal/des.h>
+@@ -1021,6 +1022,18 @@ static int ablk_perform(struct skcipher_request *req, int encrypt)
+ 	if (sg_nents(req->src) > 1 || sg_nents(req->dst) > 1)
+ 		return ixp4xx_cipher_fallback(req, encrypt);
+ 
++	/*
++	 * The NPE does not carry the counter beyond its low 32 bits. Leave
++	 * requests that wrap it to the fallback.
++	 */
++	if (ctr && ivsize == AES_BLOCK_SIZE) {
++		u32 first = get_unaligned_be32(req->iv + AES_BLOCK_SIZE - 4);
++		u32 blocks = DIV_ROUND_UP(nbytes, AES_BLOCK_SIZE);
++
++		if (blocks && first + blocks - 1 < first)
++			return ixp4xx_cipher_fallback(req, encrypt);
++	}
++
+ 	if (qmgr_stat_full(send_qid))
+ 		return -EAGAIN;
+ 	if (atomic_read(&ctx->configuring))
+-- 
+2.39.5
+

@@ -1,0 +1,39 @@
+From 46fa4f25a014e16dd10fe8d93d56cd4b6fb81b13 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 20:02:48 +0100
+Subject: [PATCH 11/14] crypto: ixp4xx - Use the encryption context for CTR
+ decryption
+
+The decryption context of an AES transform holds the reverse key and
+is switched to decryption once the NPE has generated that key. In CTR
+mode decryption is the same operation as encryption, so ctr(aes)
+decryption gave wrong results. rfc3686(ctr(aes)) already uses the
+encryption path for both directions.
+
+Use the encryption context for ctr(aes) decryption as well.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index 7a8033c..739167d 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -1147,6 +1147,11 @@ static int ablk_encrypt(struct skcipher_request *req)
+ 
+ static int ablk_decrypt(struct skcipher_request *req)
+ {
++	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
++
++	/* CTR decryption is the same operation as encryption */
++	if ((cipher_cfg_enc(crypto_skcipher_tfm(tfm)) & MOD_MODE_MASK) == MOD_CTR)
++		return ablk_perform(req, 1);
+ 	return ablk_perform(req, 0);
+ }
+ 
+-- 
+2.39.5
+

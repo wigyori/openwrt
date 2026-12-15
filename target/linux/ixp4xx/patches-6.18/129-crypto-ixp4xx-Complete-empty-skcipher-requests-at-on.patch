@@ -1,0 +1,37 @@
+From bd7ccc192e020454b5ca425c8b8691dc3f8d6b82 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 20:02:48 +0100
+Subject: [PATCH 10/14] crypto: ixp4xx - Complete empty skcipher requests at
+ once
+
+An skcipher request without data was passed to the NPE with an empty
+buffer chain, that is a source address of 0. The self-tests send such
+requests, and afterwards the NPE stopped completing operations: key
+setup and requests of other transforms waited forever.
+
+Complete empty requests immediately, as the generic implementations do.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index 7088e6d..7a8033c 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -1047,6 +1047,10 @@ static int ablk_perform(struct skcipher_request *req, int encrypt)
+ 	if (req->cryptlen % crypto_skcipher_blocksize(tfm))
+ 		return -EINVAL;
+ 
++	/* Nothing to do; the NPE must not get a request without data */
++	if (!nbytes)
++		return 0;
++
+ 	if (sg_nents(req->src) > 1 || sg_nents(req->dst) > 1)
+ 		return ixp4xx_cipher_fallback(req, encrypt);
+ 
+-- 
+2.39.5
+

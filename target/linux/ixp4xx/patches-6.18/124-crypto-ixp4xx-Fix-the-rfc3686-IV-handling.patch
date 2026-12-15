@@ -1,0 +1,70 @@
+From bc8cb5316bdd126c826ef710429baf36bbd34b21 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 18:37:57 +0100
+Subject: [PATCH 5/14] crypto: ixp4xx - Fix the rfc3686 IV handling
+
+rfc3686(ctr(aes)) takes an 8-byte IV, but the driver declared 16 bytes,
+so callers and the self-tests passed IVs of the wrong size. Declare
+CTR_RFC3686_IV_SIZE.
+
+ablk_rfc3686_crypt() builds the 16-byte counter block and passes it to
+ablk_perform(), which copied only ivsize bytes of it to the NPE. Copy
+the whole block in CTR mode.
+
+Requests with more than one scatterlist entry went to the software
+fallback with the counter block as their IV. The fallback is
+rfc3686(ctr(aes)) as well and builds its own counter block, so the
+result was wrong. Pass such requests to the fallback with their own IV.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index cbfd792..6255145 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -1009,6 +1009,8 @@ static int ablk_perform(struct skcipher_request *req, int encrypt)
+ 	struct ablk_ctx *req_ctx = skcipher_request_ctx(req);
+ 	struct buffer_desc *buf, src_hook;
+ 	struct device *dev = &pdev->dev;
++	bool ctr = (cipher_cfg_enc(crypto_skcipher_tfm(tfm)) & MOD_MODE_MASK) ==
++		   MOD_CTR;
+ 	unsigned int offset;
+ 	gfp_t flags = req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP ?
+ 				GFP_KERNEL : GFP_ATOMIC;
+@@ -1037,7 +1039,8 @@ static int ablk_perform(struct skcipher_request *req, int encrypt)
+ 	crypt->crypt_len = nbytes;
+ 
+ 	BUG_ON(ivsize && !req->iv);
+-	memcpy(crypt->iv, req->iv, ivsize);
++	/* In CTR mode the NPE takes the whole counter block */
++	memcpy(crypt->iv, req->iv, ctr ? AES_BLOCK_SIZE : ivsize);
+ 	if (ivsize > 0 && !encrypt) {
+ 		offset = req->cryptlen - ivsize;
+ 		scatterwalk_map_and_copy(req_ctx->iv, req->src, offset, ivsize, 0);
+@@ -1103,6 +1106,10 @@ static int ablk_rfc3686_crypt(struct skcipher_request *req)
+ 	u8 *info = req->iv;
+ 	int ret;
+ 
++	/* The fallback takes the request with its own IV */
++	if (sg_nents(req->src) > 1 || sg_nents(req->dst) > 1)
++		return ixp4xx_cipher_fallback(req, 1);
++
+ 	/* set up counter block */
+ 	memcpy(iv, ctx->nonce, CTR_RFC3686_NONCE_SIZE);
+ 	memcpy(iv + CTR_RFC3686_NONCE_SIZE, info, CTR_RFC3686_IV_SIZE);
+@@ -1435,7 +1442,7 @@ static struct ixp_alg ixp4xx_algos[] = {
+ 
+ 		.min_keysize		= AES_MIN_KEY_SIZE,
+ 		.max_keysize		= AES_MAX_KEY_SIZE,
+-		.ivsize			= AES_BLOCK_SIZE,
++		.ivsize			= CTR_RFC3686_IV_SIZE,
+ 		.setkey			= ablk_rfc3686_setkey,
+ 		.encrypt		= ablk_rfc3686_crypt,
+ 		.decrypt		= ablk_rfc3686_crypt,
+-- 
+2.39.5
+

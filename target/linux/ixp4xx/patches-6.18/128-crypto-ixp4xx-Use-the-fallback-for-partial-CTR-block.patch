@@ -1,0 +1,45 @@
+From d8240b83ad18c936709e2aba5532f6a184134be1 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 19:08:14 +0100
+Subject: [PATCH 9/14] crypto: ixp4xx - Use the fallback for partial CTR blocks
+
+CTR mode allows any request length, but the NPE gives a wrong result
+when the request ends in a partial block, as in the self-tests' 499-byte
+ctr(aes) vector. Pass such requests to the software fallback, for
+rfc3686(ctr(aes)) before the counter block is built, so the fallback
+gets the request's own IV.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index 6d9fb69..7088e6d 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -1054,6 +1054,10 @@ static int ablk_perform(struct skcipher_request *req, int encrypt)
+ 	 * The NPE does not carry the counter beyond its low 32 bits. Leave
+ 	 * requests that wrap it to the fallback.
+ 	 */
++	/* The NPE cannot end a CTR operation in a partial block */
++	if (ctr && nbytes % AES_BLOCK_SIZE)
++		return ixp4xx_cipher_fallback(req, encrypt);
++
+ 	if (ctr && ivsize == AES_BLOCK_SIZE) {
+ 		u32 first = get_unaligned_be32(req->iv + AES_BLOCK_SIZE - 4);
+ 		u32 blocks = DIV_ROUND_UP(nbytes, AES_BLOCK_SIZE);
+@@ -1151,7 +1155,8 @@ static int ablk_rfc3686_crypt(struct skcipher_request *req)
+ 	int ret;
+ 
+ 	/* The fallback takes the request with its own IV */
+-	if (sg_nents(req->src) > 1 || sg_nents(req->dst) > 1)
++	if (sg_nents(req->src) > 1 || sg_nents(req->dst) > 1 ||
++	    req->cryptlen % AES_BLOCK_SIZE)
+ 		return ixp4xx_cipher_fallback(req, 1);
+ 
+ 	/* set up counter block */
+-- 
+2.39.5
+

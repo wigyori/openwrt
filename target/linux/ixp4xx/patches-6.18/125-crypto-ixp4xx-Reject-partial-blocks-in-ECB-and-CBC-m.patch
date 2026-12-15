@@ -1,0 +1,37 @@
+From 5e040525cbd70452d07bbb7c3dff25cc72e9ec5e Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 18:37:57 +0100
+Subject: [PATCH 6/14] crypto: ixp4xx - Reject partial blocks in ECB and CBC
+ mode
+
+The driver passed ECB and CBC requests whose length is not a multiple
+of the block size to the NPE (or to the fallback for multi-segment
+requests) instead of failing them, so the self-tests' random vectors
+with odd lengths "unexpectedly succeeded".
+
+Return -EINVAL for them, like the generic implementations. CTR mode has
+a block size of 1 and is not affected.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index 6255145..a952c20 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -1015,6 +1015,9 @@ static int ablk_perform(struct skcipher_request *req, int encrypt)
+ 	gfp_t flags = req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP ?
+ 				GFP_KERNEL : GFP_ATOMIC;
+ 
++	if (req->cryptlen % crypto_skcipher_blocksize(tfm))
++		return -EINVAL;
++
+ 	if (sg_nents(req->src) > 1 || sg_nents(req->dst) > 1)
+ 		return ixp4xx_cipher_fallback(req, encrypt);
+ 
+-- 
+2.39.5
+

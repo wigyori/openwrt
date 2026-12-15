@@ -1,0 +1,43 @@
+From 140a293593a0915e1293a5dd0f38e3d7e7a0d60d Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 21:14:35 +0100
+Subject: [PATCH 14/14] crypto: ixp4xx - Raise the priority of the authenc
+ AEADs
+
+The authenc template gives its instances a priority of about ten times
+that of their cipher plus that of their hash, so the generic
+compositions have priorities from about 1000 to 3300. With priority 300
+the NPE AEADs never won against them: once the first transform had
+allocated its software fallback, the generic instance registered for
+that fallback was chosen for every later request, IPsec included.
+
+Register the AEADs at priority 3500, above any authenc composition.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index 3e03024..5d5b9ff 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -1707,7 +1707,13 @@ static int ixp_crypto_probe(struct platform_device *_pdev)
+ 		cra->base.cra_ctxsize = sizeof(struct ixp_ctx);
+ 		cra->base.cra_module = THIS_MODULE;
+ 		cra->base.cra_alignmask = 3;
+-		cra->base.cra_priority = 300;
++		/*
++		 * Above the authenc template instances, whose priority is
++		 * about ten times that of their cipher: otherwise the generic
++		 * composition, even the one allocated as this driver's own
++		 * fallback, is chosen instead.
++		 */
++		cra->base.cra_priority = 3500;
+ 
+ 		if (crypto_register_aead(cra))
+ 			dev_err(&pdev->dev, "Failed to register '%s'\n",
+-- 
+2.39.5
+

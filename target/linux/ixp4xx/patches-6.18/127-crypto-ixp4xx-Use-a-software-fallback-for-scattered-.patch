@@ -1,0 +1,181 @@
+From 3bd1b6b980a601e5146abf6046023aa70cb208d9 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 18:38:18 +0100
+Subject: [PATCH 8/14] crypto: ixp4xx - Use a software fallback for scattered
+ AEAD requests
+
+AEAD requests whose source or destination spans more than one
+scatterlist entry are passed to the NPE as a chain of buffers, and the
+results are wrong: the self-tests report that encryption overran the
+destination buffer as soon as the data is split. The skcipher path
+already sends such requests to a software fallback for the same reason.
+
+Allocate a fallback for each AEAD transform, keep its key and
+authentication size in step, and pass requests with more than one
+scatterlist entry to it. Mark the algorithms as needing a fallback so
+that they are not picked as one.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 74 +++++++++++++++++++--
+ 1 file changed, 69 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index d4b6975..6d9fb69 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -163,6 +163,7 @@ struct aead_ctx {
+ 	/* used when the hmac is not on one sg entry */
+ 	u8 *hmac_virt;
+ 	int encrypt;
++	struct aead_request fallback_req;	/* keep at the end */
+ };
+ 
+ struct ix_hash_algo {
+@@ -190,6 +191,7 @@ struct ixp_ctx {
+ 	atomic_t configuring;
+ 	struct completion completion;
+ 	struct crypto_skcipher *fallback_tfm;
++	struct crypto_aead *fallback_aead;
+ };
+ 
+ struct ixp_alg {
+@@ -630,6 +632,13 @@ static void free_sa_dir(struct ix_sa_dir *dir)
+ 	dma_pool_free(ctx_pool, dir->npe_ctx, dir->npe_ctx_phys);
+ }
+ 
++static struct crypto_aead *ctx_fallback(struct crypto_aead *tfm)
++{
++	struct ixp_ctx *ctx = crypto_aead_ctx(tfm);
++
++	return ctx->fallback_aead;
++}
++
+ static int init_tfm(struct crypto_tfm *tfm)
+ {
+ 	struct ixp_ctx *ctx = crypto_tfm_ctx(tfm);
+@@ -670,8 +679,24 @@ static int init_tfm_ablk(struct crypto_skcipher *tfm)
+ 
+ static int init_tfm_aead(struct crypto_aead *tfm)
+ {
+-	crypto_aead_set_reqsize(tfm, sizeof(struct aead_ctx));
+-	return init_tfm(crypto_aead_tfm(tfm));
++	struct ixp_ctx *ctx = crypto_aead_ctx(tfm);
++	const char *name = crypto_tfm_alg_name(crypto_aead_tfm(tfm));
++	int ret;
++
++	ctx->fallback_aead = crypto_alloc_aead(name, 0,
++					       CRYPTO_ALG_NEED_FALLBACK);
++	if (IS_ERR(ctx->fallback_aead)) {
++		pr_err("ERROR: Cannot allocate fallback for %s %ld\n",
++		       name, PTR_ERR(ctx->fallback_aead));
++		return PTR_ERR(ctx->fallback_aead);
++	}
++
++	crypto_aead_set_reqsize(tfm, sizeof(struct aead_ctx) +
++				crypto_aead_reqsize(ctx->fallback_aead));
++	ret = init_tfm(crypto_aead_tfm(tfm));
++	if (ret)
++		crypto_free_aead(ctx->fallback_aead);
++	return ret;
+ }
+ 
+ static void exit_tfm(struct crypto_tfm *tfm)
+@@ -693,6 +718,9 @@ static void exit_tfm_ablk(struct crypto_skcipher *tfm)
+ 
+ static void exit_tfm_aead(struct crypto_aead *tfm)
+ {
++	struct ixp_ctx *ctx = crypto_aead_ctx(tfm);
++
++	crypto_free_aead(ctx->fallback_aead);
+ 	exit_tfm(crypto_aead_tfm(tfm));
+ }
+ 
+@@ -1301,8 +1329,13 @@ static int aead_setauthsize(struct crypto_aead *tfm, unsigned int authsize)
+ {
+ 	int max = crypto_aead_maxauthsize(tfm) >> 2;
+ 
++	int ret;
++
+ 	if ((authsize >> 2) < 1 || (authsize >> 2) > max || (authsize & 3))
+ 		return -EINVAL;
++	ret = crypto_aead_setauthsize(ctx_fallback(tfm), authsize);
++	if (ret)
++		return ret;
+ 	return aead_setup(tfm, authsize);
+ }
+ 
+@@ -1327,7 +1360,8 @@ static int aead_setkey(struct crypto_aead *tfm, const u8 *key,
+ 	ctx->enckey_len = keys.enckeylen;
+ 
+ 	memzero_explicit(&keys, sizeof(keys));
+-	return aead_setup(tfm, crypto_aead_authsize(tfm));
++	return aead_setup(tfm, crypto_aead_authsize(tfm)) ?:
++	       crypto_aead_setkey(ctx_fallback(tfm), key, keylen);
+ badkey:
+ 	memzero_explicit(&keys, sizeof(keys));
+ 	return -EINVAL;
+@@ -1358,19 +1392,48 @@ static int des3_aead_setkey(struct crypto_aead *tfm, const u8 *key,
+ 	ctx->enckey_len = keys.enckeylen;
+ 
+ 	memzero_explicit(&keys, sizeof(keys));
+-	return aead_setup(tfm, crypto_aead_authsize(tfm));
++	return aead_setup(tfm, crypto_aead_authsize(tfm)) ?:
++	       crypto_aead_setkey(ctx_fallback(tfm), key, keylen);
+ badkey:
+ 	memzero_explicit(&keys, sizeof(keys));
+ 	return err;
+ }
+ 
++/*
++ * The NPE handles requests in a single buffer, but chains of more than
++ * one buffer give wrong results. Leave those to the software fallback.
++ */
++static bool aead_need_fallback(struct aead_request *req)
++{
++	return sg_nents(req->src) > 1 || sg_nents(req->dst) > 1;
++}
++
++static int aead_do_fallback(struct aead_request *req, bool encrypt)
++{
++	struct aead_ctx *rctx = aead_request_ctx(req);
++	struct aead_request *subreq = &rctx->fallback_req;
++
++	aead_request_set_tfm(subreq, ctx_fallback(crypto_aead_reqtfm(req)));
++	aead_request_set_callback(subreq, req->base.flags,
++				  req->base.complete, req->base.data);
++	aead_request_set_crypt(subreq, req->src, req->dst, req->cryptlen,
++			       req->iv);
++	aead_request_set_ad(subreq, req->assoclen);
++	return encrypt ? crypto_aead_encrypt(subreq) :
++			 crypto_aead_decrypt(subreq);
++}
++
+ static int aead_encrypt(struct aead_request *req)
+ {
++	if (aead_need_fallback(req))
++		return aead_do_fallback(req, true);
+ 	return aead_perform(req, 1, req->assoclen, req->cryptlen, req->iv);
+ }
+ 
+ static int aead_decrypt(struct aead_request *req)
+ {
++	if (aead_need_fallback(req))
++		return aead_do_fallback(req, false);
+ 	return aead_perform(req, 0, req->assoclen, req->cryptlen, req->iv);
+ }
+ 
+@@ -1606,7 +1669,8 @@ static int ixp_crypto_probe(struct platform_device *_pdev)
+ 		/* authenc */
+ 		cra->base.cra_flags = CRYPTO_ALG_KERN_DRIVER_ONLY |
+ 				      CRYPTO_ALG_ASYNC |
+-				      CRYPTO_ALG_ALLOCATES_MEMORY;
++				      CRYPTO_ALG_ALLOCATES_MEMORY |
++				      CRYPTO_ALG_NEED_FALLBACK;
+ 		cra->setkey = cra->setkey ?: aead_setkey;
+ 		cra->setauthsize = aead_setauthsize;
+ 		cra->encrypt = aead_encrypt;
+-- 
+2.39.5
+

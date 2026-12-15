@@ -1,0 +1,66 @@
+From 6f10dffee6acb50be3f9b3faee6bc17803c80e48 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 18:07:15 +0100
+Subject: [PATCH 4/14] crypto: ixp4xx - Pass the full key to the rfc3686
+ fallback
+
+ablk_rfc3686_setkey() strips the nonce from the key and passes the
+rest to ablk_setkey(), which also sets it on the software fallback.
+The fallback is an rfc3686(ctr(aes)) transform as well and expects the
+nonce at the end of the key, so it rejected the shortened key and
+setkey failed with -EINVAL for every valid key.
+
+Give the fallback the key as passed in.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index e455a84..cbfd792 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -917,8 +917,9 @@ static struct buffer_desc *chainup_buffers(struct device *dev,
+ 	return buf;
+ }
+ 
+-static int ablk_setkey(struct crypto_skcipher *tfm, const u8 *key,
+-		       unsigned int key_len)
++static int __ablk_setkey(struct crypto_skcipher *tfm, const u8 *key,
++			 unsigned int key_len, const u8 *fb_key,
++			 unsigned int fb_key_len)
+ {
+ 	struct ixp_ctx *ctx = crypto_skcipher_ctx(tfm);
+ 	int ret;
+@@ -944,7 +945,13 @@ out:
+ 	crypto_skcipher_clear_flags(ctx->fallback_tfm, CRYPTO_TFM_REQ_MASK);
+ 	crypto_skcipher_set_flags(ctx->fallback_tfm, tfm->base.crt_flags & CRYPTO_TFM_REQ_MASK);
+ 
+-	return crypto_skcipher_setkey(ctx->fallback_tfm, key, key_len);
++	return crypto_skcipher_setkey(ctx->fallback_tfm, fb_key, fb_key_len);
++}
++
++static int ablk_setkey(struct crypto_skcipher *tfm, const u8 *key,
++		       unsigned int key_len)
++{
++	return __ablk_setkey(tfm, key, key_len, key, key_len);
+ }
+ 
+ static int ablk_des3_setkey(struct crypto_skcipher *tfm, const u8 *key,
+@@ -966,8 +973,9 @@ static int ablk_rfc3686_setkey(struct crypto_skcipher *tfm, const u8 *key,
+ 	memcpy(ctx->nonce, key + (key_len - CTR_RFC3686_NONCE_SIZE),
+ 	       CTR_RFC3686_NONCE_SIZE);
+ 
+-	key_len -= CTR_RFC3686_NONCE_SIZE;
+-	return ablk_setkey(tfm, key, key_len);
++	/* The fallback is rfc3686(ctr(aes)) too and takes the nonce */
++	return __ablk_setkey(tfm, key, key_len - CTR_RFC3686_NONCE_SIZE,
++			     key, key_len);
+ }
+ 
+ static int ixp4xx_cipher_fallback(struct skcipher_request *areq, int encrypt)
+-- 
+2.39.5
+

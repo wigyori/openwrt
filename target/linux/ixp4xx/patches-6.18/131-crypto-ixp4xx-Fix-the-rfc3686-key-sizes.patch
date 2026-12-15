@@ -1,0 +1,38 @@
+From befec272385c356205e9f237a1080684bff06c99 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 20:31:28 +0100
+Subject: [PATCH 12/14] crypto: ixp4xx - Fix the rfc3686 key sizes
+
+The rfc3686(ctr(aes)) key is the AES key followed by a 4-byte nonce,
+but the driver declared the plain AES key sizes. The crypto API then
+rejected AES-256 keys with their nonce, and accepted 16-byte keys that
+leave a 12-byte AES key.
+
+Declare the AES key sizes plus the nonce size.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index 739167d..db093ac 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -1533,8 +1533,10 @@ static struct ixp_alg ixp4xx_algos[] = {
+ 		.base.cra_name		= "rfc3686(ctr(aes))",
+ 		.base.cra_blocksize	= 1,
+ 
+-		.min_keysize		= AES_MIN_KEY_SIZE,
+-		.max_keysize		= AES_MAX_KEY_SIZE,
++		.min_keysize		= AES_MIN_KEY_SIZE +
++					  CTR_RFC3686_NONCE_SIZE,
++		.max_keysize		= AES_MAX_KEY_SIZE +
++					  CTR_RFC3686_NONCE_SIZE,
+ 		.ivsize			= CTR_RFC3686_IV_SIZE,
+ 		.setkey			= ablk_rfc3686_setkey,
+ 		.encrypt		= ablk_rfc3686_crypt,
+-- 
+2.39.5
+

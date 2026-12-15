@@ -1,0 +1,57 @@
+From 0cdd8ca35ce6d3e2fdbfcc2579808657f60e56e5 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 18:07:15 +0100
+Subject: [PATCH 3/14] crypto: ixp4xx - Return the correct output IV in CTR mode
+
+On completion the driver returned the CBC output IV for every mode with
+an IV: the last ciphertext block after encryption and the last input
+block after decryption. In CTR mode the output IV is the counter
+advanced by the number of blocks processed, so ctr(aes) failed the
+self-tests' output IV check.
+
+Advance the counter instead for ctr(aes). rfc3686(ctr(aes)) leaves its
+IV unchanged, like the generic implementation.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+index ce6128b..e455a84 100644
+--- a/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
++++ b/drivers/crypto/intel/ixp4xx/ixp4xx_crypto.c
+@@ -56,6 +56,7 @@
+ #define MOD_CTR     0x1000
+ #define MOD_CBC_ENC 0x2000
+ #define MOD_CBC_DEC 0x3000
++#define MOD_MODE_MASK 0x3000
+ #define MOD_CCM_ENC 0x4000
+ #define MOD_CCM_DEC 0x5000
+ 
+@@ -395,7 +396,20 @@ static void one_packet(dma_addr_t phys)
+ 		unsigned int ivsize = crypto_skcipher_ivsize(tfm);
+ 		unsigned int offset;
+ 
+-		if (ivsize > 0) {
++		if (ivsize > 0 &&
++		    (cipher_cfg_enc(crypto_skcipher_tfm(tfm)) & MOD_MODE_MASK) == MOD_CTR) {
++			/*
++			 * CTR: the output IV is the counter advanced by the
++			 * number of blocks processed. rfc3686 keeps its IV.
++			 */
++			if (ivsize == AES_BLOCK_SIZE) {
++				unsigned int n = DIV_ROUND_UP(req->cryptlen,
++							      AES_BLOCK_SIZE);
++
++				while (n--)
++					crypto_inc(req->iv, AES_BLOCK_SIZE);
++			}
++		} else if (ivsize > 0) {
+ 			offset = req->cryptlen - ivsize;
+ 			if (req_ctx->encrypt) {
+ 				scatterwalk_map_and_copy(req->iv, req->dst,
+-- 
+2.39.5
+
