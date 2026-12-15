@@ -1,0 +1,797 @@
+From d28c51ffebf13daa0f0b771c9ded78bf2ea008b2 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 17:30:16 +0100
+Subject: [PATCH 4/4] crypto: safexcel-1141: add HMAC-SHA1 and HMAC-MD5 authenc
+ AEADs
+
+The packet engine can encrypt and authenticate in one pass, in the
+order IPsec ESP uses: a region at the start of the data is
+authenticated only, the rest is encrypted and then authenticated, or
+authenticated and then decrypted. Use it to register
+authenc(hmac(sha1),cbc(aes)), authenc(hmac(sha1),cbc(des3_ede)),
+authenc(hmac(sha1),cbc(des)) and the same three with hmac(md5), for the
+ciphers and hashes the device-information register reports. They use
+priority 4000, above the authenc template instance the kernel would
+otherwise build around this driver's own cbc() skciphers (priority
+about 3300).
+
+The engine takes no raw HMAC key: at setkey time the inner and outer
+hash states, after one block of the padded key, are computed on the
+host with the hmac_sha1/hmac_md5 library and placed in the SA record
+with the cipher key (SHA-1 as H0..H4, MD5 as A..D with the fifth word
+zero). The associated data is the authenticated-only region; the
+engine copies it to the destination. The MAC is left in the state
+record as numeric words, which give the digest most significant byte
+first for SHA-1 and least significant byte first for MD5. On
+encryption the driver appends it after the ciphertext, truncated to
+the authentication size (at most 20 bytes for SHA-1, 16 for MD5). On
+decryption the driver saves the received ICV before submission and
+compares it with the computed MAC in constant time, returning -EBADMSG
+on mismatch. In the direct-mapped case the destination already holds
+the decrypted data when the check fails.
+
+The data goes through the same direct-mapping or bounce-buffer path as
+the skciphers. A software fallback handles what the engine cannot take:
+associated data that is empty, not a multiple of four bytes or longer
+than 1020 bytes, an empty or misaligned payload, and requests longer
+than the engine's length field. As for the skciphers, the generic
+composition (authenc(hmac-sha1-lib,cbc(aes-generic)) and so on) is
+preferred as fallback, and a transform without a fallback still
+initialises. The engine's IV write-back is not used.
+
+The HMAC-MD5 combinations were checked with a differential AF_ALG test
+against the generic implementation (all key sizes, authentication keys
+shorter than, equal to and longer than the block size, truncated and
+full-length ICVs, encryption, decryption and corrupted-ICV rejection)
+and by IPsec ESP interoperation with a software peer.
+
+This driver was written from a hardware specification, without access
+to the source code of other drivers for this device.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/Kconfig                 |  10 +-
+ drivers/crypto/safenet/Makefile        |   2 +-
+ drivers/crypto/safenet/aead.c          | 483 +++++++++++++++++++++++++
+ drivers/crypto/safenet/cipher.c        |  11 +-
+ drivers/crypto/safenet/pe.c            |  22 +-
+ drivers/crypto/safenet/safexcel-1141.h |  29 ++
+ 6 files changed, 549 insertions(+), 8 deletions(-)
+ create mode 100644 drivers/crypto/safenet/aead.c
+
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+index 27f4df8e6..ab283cb6d 100644
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -783,13 +783,19 @@ config CRYPTO_DEV_SAFEXCEL_1141
+ 	tristate "SafeNet SafeXcel-1141/1741 security processor"
+ 	depends on PCI
+ 	depends on HW_RANDOM
++	select CRYPTO_AEAD
++	select CRYPTO_AUTHENC
+ 	select CRYPTO_LIB_DES
++	select CRYPTO_LIB_MD5
++	select CRYPTO_LIB_SHA1
+ 	select CRYPTO_SKCIPHER
+ 	help
+ 	  Say Y or M here to support the SafeNet SafeXcel-1141 and
+ 	  SafeXcel-1741 PCI security processors. The driver offers the
+-	  hardware random number generator and CBC-mode AES, DES and 3DES
+-	  on the packet engine; the public-key unit is left idle.
++	  hardware random number generator, CBC-mode AES, DES and 3DES, and
++	  their combination with HMAC-SHA1 or HMAC-MD5 for IPsec, on the
++	  packet engine;
++	  the public-key unit is left idle.
+ 
+ 	  If built as a module, it will be called safexcel-1141.
+ 
+diff --git a/drivers/crypto/safenet/Makefile b/drivers/crypto/safenet/Makefile
+index bcb418311..525c1d2fd 100644
+--- a/drivers/crypto/safenet/Makefile
++++ b/drivers/crypto/safenet/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_CRYPTO_DEV_SAFEXCEL_1141) += safexcel-1141.o
+-safexcel-1141-y := buf.o cipher.o core.o pe.o rng.o
++safexcel-1141-y := aead.o buf.o cipher.o core.o pe.o rng.o
+diff --git a/drivers/crypto/safenet/aead.c b/drivers/crypto/safenet/aead.c
+new file mode 100644
+index 000000000..d7a2f6495
+--- /dev/null
++++ b/drivers/crypto/safenet/aead.c
+@@ -0,0 +1,483 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SafeNet SafeXcel-1141/1741: HMAC-SHA1 or HMAC-MD5 with AES, DES or 3DES
++ * in CBC mode ("authenc"), as used by IPsec ESP
++ *
++ * Each request is one engine operation over [associated data][payload]:
++ * the associated data is authenticated only, the payload is encrypted
++ * and then authenticated (or authenticated and then decrypted). The
++ * engine copies the associated data to the destination and leaves the
++ * MAC in the state record; the host appends it as the ICV, truncated to
++ * the requested size, or compares it with the received ICV. The engine
++ * cannot take a raw HMAC key, so the inner and outer hash states are
++ * computed on the host at setkey time.
++ *
++ * Layouts the engine cannot take (associated data empty, not a multiple
++ * of four bytes or longer than 1020 bytes, empty payload, or too long in
++ * total) go to a software fallback.
++ *
++ * Copyright (C) 2026 Zoltan HERPAI <wigyori@uid0.hu>
++ */
++
++#include <linux/bitfield.h>
++#include <linux/device.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/scatterlist.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <crypto/aes.h>
++#include <crypto/algapi.h>
++#include <crypto/authenc.h>
++#include <crypto/internal/aead.h>
++#include <crypto/internal/des.h>
++#include <crypto/md5.h>
++#include <crypto/scatterwalk.h>
++#include <crypto/sha1.h>
++
++#include "safexcel-1141.h"
++
++/*
++ * Above the authenc template instantiated around this driver's own
++ * cbc() skciphers (about ten times their priority plus the hash's), so
++ * that the one-pass operation is preferred.
++ */
++#define SX_AEAD_PRIORITY	4000
++
++/* The authenticated-only region is given in words, at most 255 */
++#define SX_AEAD_MAX_ASSOC	(255 * 4)
++
++struct sx_aead_alg {
++	struct aead_alg alg;
++	u32 cipher;
++	u32 hash;
++	u32 devinfo;
++	bool registered;
++};
++
++struct sx_aead_ctx {
++	struct sx_dev *sx;
++	struct crypto_aead *fallback;
++	u32 cipher;
++	u32 hash;
++	u32 aes_klen;
++	unsigned int keylen;
++	u8 key[SX_MAX_KEY_SIZE];
++	u32 hstate[2 * SX_HASH_WORDS];
++};
++
++struct sx_aead_req {
++	struct sx_op op;
++	struct aead_request *req;
++	struct sx_buf buf;
++	unsigned int len;
++	bool encrypt;
++	u8 icv[SHA1_DIGEST_SIZE];
++	/* Must be last: followed by the fallback's request context */
++	struct aead_request fallback_req;
++};
++
++static struct sx_aead_alg *sx_aead_alg_of(struct crypto_aead *tfm)
++{
++	return container_of(crypto_aead_alg(tfm), struct sx_aead_alg, alg);
++}
++
++static int sx_aead_setkey(struct crypto_aead *tfm, const u8 *key,
++			  unsigned int keylen)
++{
++	struct sx_aead_ctx *ctx = crypto_aead_ctx(tfm);
++	struct crypto_authenc_keys keys;
++	union {
++		struct hmac_sha1_key sha1;
++		struct hmac_md5_key md5;
++	} hkey;
++	unsigned int i;
++	int ret;
++
++	ret = crypto_authenc_extractkeys(&keys, key, keylen);
++	if (ret)
++		goto out;
++
++	switch (ctx->cipher) {
++	case SX_CIPHER_AES:
++		ret = aes_check_keylen(keys.enckeylen);
++		break;
++	case SX_CIPHER_3DES:
++		ret = verify_aead_des3_key(tfm, keys.enckey, keys.enckeylen);
++		break;
++	default:
++		ret = verify_aead_des_key(tfm, keys.enckey, keys.enckeylen);
++		break;
++	}
++	if (ret)
++		goto out;
++
++	if (ctx->fallback) {
++		crypto_aead_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
++		crypto_aead_set_flags(ctx->fallback, crypto_aead_get_flags(tfm) &
++				      CRYPTO_TFM_REQ_MASK);
++		ret = crypto_aead_setkey(ctx->fallback, key, keylen);
++		if (ret)
++			goto out;
++	}
++
++	/* 2, 3 or 4 for 128, 192 or 256 bits; 0 for DES and 3DES */
++	ctx->aes_klen = ctx->cipher == SX_CIPHER_AES ? keys.enckeylen / 8 : 0;
++	memcpy(ctx->key, keys.enckey, keys.enckeylen);
++	ctx->keylen = keys.enckeylen;
++
++	/*
++	 * Hash state after one block of key ^ ipad and of key ^ opad, as
++	 * numeric words: SHA-1 H0..H4, or MD5 A..D with the fifth word 0
++	 */
++	memset(ctx->hstate, 0, sizeof(ctx->hstate));
++	if (ctx->hash == SX_HASH_MD5) {
++		hmac_md5_preparekey(&hkey.md5, keys.authkey, keys.authkeylen);
++		for (i = 0; i < MD5_HASH_WORDS; i++) {
++			ctx->hstate[i] = hkey.md5.istate.h[i];
++			ctx->hstate[SX_HASH_WORDS + i] = hkey.md5.ostate.h[i];
++		}
++	} else {
++		hmac_sha1_preparekey(&hkey.sha1, keys.authkey, keys.authkeylen);
++		for (i = 0; i < SX_HASH_WORDS; i++) {
++			ctx->hstate[i] = hkey.sha1.istate.h[i];
++			ctx->hstate[SX_HASH_WORDS + i] = hkey.sha1.ostate.h[i];
++		}
++	}
++	memzero_explicit(&hkey, sizeof(hkey));
++
++out:
++	memzero_explicit(&keys, sizeof(keys));
++	return ret;
++}
++
++static int sx_aead_setauthsize(struct crypto_aead *tfm, unsigned int authsize)
++{
++	struct sx_aead_ctx *ctx = crypto_aead_ctx(tfm);
++
++	if (!ctx->fallback)
++		return 0;
++
++	return crypto_aead_setauthsize(ctx->fallback, authsize);
++}
++
++static void sx_aead_done(struct sx_dev *sx, struct sx_op *op)
++{
++	struct sx_aead_req *rctx = container_of(op, struct sx_aead_req, op);
++	struct aead_request *req = rctx->req;
++	struct sx_aead_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
++	unsigned int authsize = crypto_aead_authsize(crypto_aead_reqtfm(req));
++	void *bounce = rctx->buf.bounce;
++	u8 mac[SHA1_DIGEST_SIZE];
++	int err = op->err;
++	unsigned int i;
++
++	sx_buf_unmap(sx, &rctx->buf);
++
++	if (!err) {
++		/*
++		 * SHA-1 state words give the digest most significant byte
++		 * first, MD5 ones (the first four) least significant first
++		 */
++		if (ctx->hash == SX_HASH_MD5) {
++			for (i = 0; i < MD5_HASH_WORDS; i++)
++				put_unaligned_le32(op->hash[i], mac + 4 * i);
++		} else {
++			for (i = 0; i < SX_HASH_WORDS; i++)
++				put_unaligned_be32(op->hash[i], mac + 4 * i);
++		}
++
++		if (!rctx->encrypt && crypto_memneq(mac, rctx->icv, authsize))
++			err = -EBADMSG;
++	}
++
++	if (!err) {
++		if (bounce)
++			memcpy_to_sglist(req->dst, 0, bounce, rctx->len);
++		if (rctx->encrypt)
++			memcpy_to_sglist(req->dst, rctx->len, mac, authsize);
++	}
++
++	memzero_explicit(mac, sizeof(mac));
++	sx_buf_free(&rctx->buf);
++	aead_request_complete(req, err);
++}
++
++static int sx_aead_fallback(struct aead_request *req, bool encrypt)
++{
++	struct sx_aead_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
++	struct sx_aead_req *rctx = aead_request_ctx(req);
++	struct aead_request *subreq = &rctx->fallback_req;
++
++	if (!ctx->fallback) {
++		dev_warn_ratelimited(ctx->sx->dev,
++				     "no software fallback for assoclen %u, cryptlen %u\n",
++				     req->assoclen, req->cryptlen);
++		return -EOPNOTSUPP;
++	}
++
++	aead_request_set_tfm(subreq, ctx->fallback);
++	aead_request_set_callback(subreq, req->base.flags, req->base.complete,
++				  req->base.data);
++	aead_request_set_crypt(subreq, req->src, req->dst, req->cryptlen,
++			       req->iv);
++	aead_request_set_ad(subreq, req->assoclen);
++
++	return encrypt ? crypto_aead_encrypt(subreq) :
++			 crypto_aead_decrypt(subreq);
++}
++
++static int sx_aead_crypt(struct aead_request *req, bool encrypt)
++{
++	struct crypto_aead *tfm = crypto_aead_reqtfm(req);
++	struct sx_aead_ctx *ctx = crypto_aead_ctx(tfm);
++	struct sx_aead_req *rctx = aead_request_ctx(req);
++	unsigned int authsize = crypto_aead_authsize(tfm);
++	unsigned int assoclen = req->assoclen;
++	struct sx_op *op = &rctx->op;
++	struct sx_dev *sx = ctx->sx;
++	unsigned int payload;
++	gfp_t gfp;
++	int ret;
++
++	if (encrypt)
++		payload = req->cryptlen;
++	else if (req->cryptlen >= authsize)
++		payload = req->cryptlen - authsize;
++	else
++		return sx_aead_fallback(req, encrypt);
++
++	if (!payload || !IS_ALIGNED(payload, crypto_aead_blocksize(tfm)) ||
++	    !assoclen || !IS_ALIGNED(assoclen, 4) ||
++	    assoclen > SX_AEAD_MAX_ASSOC || assoclen + payload > SX_MAX_LEN)
++		return sx_aead_fallback(req, encrypt);
++
++	rctx->req = req;
++	rctx->encrypt = encrypt;
++	rctx->len = assoclen + payload;
++
++	/* The received ICV, before an in-place operation can touch it */
++	if (!encrypt)
++		memcpy_from_sglist(rctx->icv, req->src, rctx->len, authsize);
++
++	gfp = (req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP) ? GFP_KERNEL :
++							     GFP_ATOMIC;
++	ret = sx_buf_map(sx, &rctx->buf, req->src, req->dst, rctx->len, gfp);
++	if (ret)
++		return ret;
++
++	op->areq = &req->base;
++	op->done = sx_aead_done;
++	op->cmd0 = FIELD_PREP(SX_CMD0_OP, SX_OP_CIPHER_HASH) |
++		   FIELD_PREP(SX_CMD0_GROUP, SX_GROUP_BASIC) |
++		   FIELD_PREP(SX_CMD0_PAD, SX_PAD_ZERO) |
++		   FIELD_PREP(SX_CMD0_CIPHER, ctx->cipher) |
++		   FIELD_PREP(SX_CMD0_HASH, ctx->hash) |
++		   FIELD_PREP(SX_CMD0_IN_BUS, SX_BUS_PCI) |
++		   FIELD_PREP(SX_CMD0_OUT_BUS, SX_BUS_PCI) |
++		   FIELD_PREP(SX_CMD0_IV_SRC, SX_IV_SRC_STATE) |
++		   FIELD_PREP(SX_CMD0_HASH_SRC, SX_HASH_SRC_SA) |
++		   SX_CMD0_SAVE_HASH;
++	if (!encrypt)
++		op->cmd0 |= SX_CMD0_INBOUND;
++	op->cmd1 = SX_CMD1_COPY_HEADER | SX_CMD1_MUTABLE |
++		   FIELD_PREP(SX_CMD1_STATE_BUS, SX_BUS_PCI) |
++		   FIELD_PREP(SX_CMD1_MODE, SX_MODE_CBC) |
++		   SX_CMD1_HMAC | SX_CMD1_REV1 |
++		   FIELD_PREP(SX_CMD1_HASH_OFFSET, assoclen / 4) |
++		   FIELD_PREP(SX_CMD1_AES_KEYLEN, ctx->aes_klen);
++	op->desc_flags = SX_DESC_LOAD_HASH | SX_DESC_FINISH_HASH;
++	op->hstate = ctx->hstate;
++	op->key = ctx->key;
++	op->keylen = ctx->keylen;
++	op->iv = req->iv;
++	op->ivlen = crypto_aead_ivsize(tfm);
++	op->src = rctx->buf.src_dma;
++	op->dst = rctx->buf.dst_dma;
++	op->len = rctx->len;
++
++	ret = sx_pe_submit(sx, op, req->base.flags &
++			   CRYPTO_TFM_REQ_MAY_BACKLOG);
++	if (ret != -EINPROGRESS && ret != -EBUSY) {
++		sx_buf_unmap(sx, &rctx->buf);
++		sx_buf_free(&rctx->buf);
++	}
++
++	return ret;
++}
++
++static int sx_aead_encrypt(struct aead_request *req)
++{
++	return sx_aead_crypt(req, true);
++}
++
++static int sx_aead_decrypt(struct aead_request *req)
++{
++	return sx_aead_crypt(req, false);
++}
++
++/*
++ * Prefer the generic C composition as fallback: an authenc found by name
++ * may be another hardware driver's, which can be unusable (e.g. failed
++ * its self-tests, so that allocating it gives -ELIBBAD).
++ */
++static const char *sx_aead_generic_name(u32 hash, u32 cipher)
++{
++	bool md5 = hash == SX_HASH_MD5;
++
++	switch (cipher) {
++	case SX_CIPHER_AES:
++		return md5 ? "authenc(hmac-md5-lib,cbc(aes-generic))" :
++			     "authenc(hmac-sha1-lib,cbc(aes-generic))";
++	case SX_CIPHER_3DES:
++		return md5 ? "authenc(hmac-md5-lib,cbc(des3_ede-generic))" :
++			     "authenc(hmac-sha1-lib,cbc(des3_ede-generic))";
++	default:
++		return md5 ? "authenc(hmac-md5-lib,cbc(des-generic))" :
++			     "authenc(hmac-sha1-lib,cbc(des-generic))";
++	}
++}
++
++static int sx_aead_init(struct crypto_aead *tfm)
++{
++	struct sx_aead_ctx *ctx = crypto_aead_ctx(tfm);
++	struct crypto_aead *fallback;
++	unsigned int reqsize = sizeof(struct sx_aead_req);
++
++	ctx->sx = sx_crypto_dev;
++	ctx->cipher = sx_aead_alg_of(tfm)->cipher;
++	ctx->hash = sx_aead_alg_of(tfm)->hash;
++
++	fallback = crypto_alloc_aead(sx_aead_generic_name(ctx->hash,
++							  ctx->cipher),
++				     0, CRYPTO_ALG_NEED_FALLBACK);
++	if (IS_ERR(fallback))
++		fallback = crypto_alloc_aead(crypto_tfm_alg_name(&tfm->base), 0,
++					     CRYPTO_ALG_NEED_FALLBACK);
++	if (IS_ERR(fallback)) {
++		/* Only layouts the engine cannot take need it */
++		dev_warn_once(ctx->sx->dev,
++			      "no software fallback for %s (%ld)\n",
++			      crypto_tfm_alg_name(&tfm->base),
++			      PTR_ERR(fallback));
++		fallback = NULL;
++	} else {
++		reqsize += crypto_aead_reqsize(fallback);
++	}
++
++	ctx->fallback = fallback;
++	crypto_aead_set_reqsize(tfm, reqsize);
++
++	return 0;
++}
++
++static void sx_aead_exit(struct crypto_aead *tfm)
++{
++	struct sx_aead_ctx *ctx = crypto_aead_ctx(tfm);
++
++	if (ctx->fallback)
++		crypto_free_aead(ctx->fallback);
++	memzero_explicit(ctx->key, sizeof(ctx->key));
++	memzero_explicit(ctx->hstate, sizeof(ctx->hstate));
++}
++
++#define SX_AEAD_ALG(_name, _drv, _hash, _cipher, _devinfo, _bs, _iv,	\
++		    _maxauth)						\
++	{								\
++		.cipher = _cipher,					\
++		.hash = _hash,						\
++		.devinfo = _devinfo,					\
++		.alg = {						\
++			.base = {					\
++				.cra_name = _name,			\
++				.cra_driver_name = _drv,		\
++				.cra_priority = SX_AEAD_PRIORITY,	\
++				.cra_flags = CRYPTO_ALG_ASYNC |		\
++					CRYPTO_ALG_KERN_DRIVER_ONLY |	\
++					CRYPTO_ALG_NEED_FALLBACK |	\
++					CRYPTO_ALG_ALLOCATES_MEMORY,	\
++				.cra_blocksize = _bs,			\
++				.cra_ctxsize =				\
++					sizeof(struct sx_aead_ctx),	\
++				.cra_module = THIS_MODULE,		\
++			},						\
++			.setkey = sx_aead_setkey,			\
++			.setauthsize = sx_aead_setauthsize,		\
++			.encrypt = sx_aead_encrypt,			\
++			.decrypt = sx_aead_decrypt,			\
++			.init = sx_aead_init,				\
++			.exit = sx_aead_exit,				\
++			.ivsize = _iv,					\
++			.maxauthsize = _maxauth,			\
++		},							\
++	}
++
++static struct sx_aead_alg sx_aead_algs[] = {
++	SX_AEAD_ALG("authenc(hmac(sha1),cbc(aes))",
++		    "authenc-hmac-sha1-cbc-aes-safexcel1141", SX_HASH_SHA1,
++		    SX_CIPHER_AES, SX_DEVINFO_AES | SX_DEVINFO_SHA1,
++		    AES_BLOCK_SIZE, AES_BLOCK_SIZE, SHA1_DIGEST_SIZE),
++	SX_AEAD_ALG("authenc(hmac(sha1),cbc(des3_ede))",
++		    "authenc-hmac-sha1-cbc-des3_ede-safexcel1141", SX_HASH_SHA1,
++		    SX_CIPHER_3DES, SX_DEVINFO_DES | SX_DEVINFO_SHA1,
++		    DES3_EDE_BLOCK_SIZE, DES3_EDE_BLOCK_SIZE, SHA1_DIGEST_SIZE),
++	SX_AEAD_ALG("authenc(hmac(sha1),cbc(des))",
++		    "authenc-hmac-sha1-cbc-des-safexcel1141", SX_HASH_SHA1,
++		    SX_CIPHER_DES, SX_DEVINFO_DES | SX_DEVINFO_SHA1,
++		    DES_BLOCK_SIZE, DES_BLOCK_SIZE, SHA1_DIGEST_SIZE),
++	SX_AEAD_ALG("authenc(hmac(md5),cbc(aes))",
++		    "authenc-hmac-md5-cbc-aes-safexcel1141", SX_HASH_MD5,
++		    SX_CIPHER_AES, SX_DEVINFO_AES | SX_DEVINFO_MD5,
++		    AES_BLOCK_SIZE, AES_BLOCK_SIZE, MD5_DIGEST_SIZE),
++	SX_AEAD_ALG("authenc(hmac(md5),cbc(des3_ede))",
++		    "authenc-hmac-md5-cbc-des3_ede-safexcel1141", SX_HASH_MD5,
++		    SX_CIPHER_3DES, SX_DEVINFO_DES | SX_DEVINFO_MD5,
++		    DES3_EDE_BLOCK_SIZE, DES3_EDE_BLOCK_SIZE, MD5_DIGEST_SIZE),
++	SX_AEAD_ALG("authenc(hmac(md5),cbc(des))",
++		    "authenc-hmac-md5-cbc-des-safexcel1141", SX_HASH_MD5,
++		    SX_CIPHER_DES, SX_DEVINFO_DES | SX_DEVINFO_MD5,
++		    DES_BLOCK_SIZE, DES_BLOCK_SIZE, MD5_DIGEST_SIZE),
++};
++
++/* Called with the registration mutex held */
++void sx_aead_unregister(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(sx_aead_algs); i++) {
++		if (!sx_aead_algs[i].registered)
++			continue;
++		crypto_unregister_aead(&sx_aead_algs[i].alg);
++		sx_aead_algs[i].registered = false;
++	}
++}
++
++/* Called with the registration mutex held and sx_crypto_dev set */
++int sx_aead_register(struct sx_dev *sx)
++{
++	struct sx_aead_alg *alg;
++	unsigned int i, n = 0;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(sx_aead_algs); i++) {
++		alg = &sx_aead_algs[i];
++		if ((sx->devinfo & alg->devinfo) != alg->devinfo)
++			continue;
++		if (alg->cipher == SX_CIPHER_3DES &&
++		    !(sx_read(sx, SX_ENGINE_ENABLES) & SX_ENGINE_ENABLES_3DES))
++			continue;
++
++		ret = crypto_register_aead(&alg->alg);
++		if (ret) {
++			dev_err(sx->dev, "cannot register %s: %d\n",
++				alg->alg.base.cra_driver_name, ret);
++			sx_aead_unregister();
++			return ret;
++		}
++		alg->registered = true;
++		n++;
++	}
++	dev_info(sx->dev, "%u AEAD algorithms registered\n", n);
++
++	return 0;
++}
+diff --git a/drivers/crypto/safenet/cipher.c b/drivers/crypto/safenet/cipher.c
+index 2fd859d1d..a38778520 100644
+--- a/drivers/crypto/safenet/cipher.c
++++ b/drivers/crypto/safenet/cipher.c
+@@ -59,7 +59,7 @@ struct sx_cipher_req {
+ 
+ /* The algorithms are backed by the first device that registers them */
+ static DEFINE_MUTEX(sx_cipher_mutex);
+-static struct sx_dev *sx_crypto_dev;
++struct sx_dev *sx_crypto_dev;
+ 
+ static struct sx_cipher_alg *sx_cipher_alg_of(struct crypto_skcipher *tfm)
+ {
+@@ -217,6 +217,8 @@ static int sx_cipher_crypt(struct skcipher_request *req, bool encrypt)
+ 	op->iv = req->iv;
+ 	op->ivlen = ivsize;
+ 	op->len = req->cryptlen;
++	op->desc_flags = 0;
++	op->hstate = NULL;
+ 
+ 	ret = sx_pe_submit(sx, op, req->base.flags &
+ 			   CRYPTO_TFM_REQ_MAY_BACKLOG);
+@@ -353,6 +355,7 @@ static void sx_cipher_unregister(void *data)
+ 
+ 	mutex_lock(&sx_cipher_mutex);
+ 	if (sx_crypto_dev == sx) {
++		sx_aead_unregister();
+ 		sx_cipher_unregister_all();
+ 		sx_crypto_dev = NULL;
+ 	}
+@@ -396,6 +399,12 @@ int sx_cipher_register(struct sx_dev *sx)
+ 	}
+ 	dev_info(sx->dev, "%u skcipher algorithms registered\n", n);
+ 
++	ret = sx_aead_register(sx);
++	if (ret) {
++		sx_cipher_unregister_all();
++		sx_crypto_dev = NULL;
++	}
++
+ out:
+ 	mutex_unlock(&sx_cipher_mutex);
+ 	if (ret)
+diff --git a/drivers/crypto/safenet/pe.c b/drivers/crypto/safenet/pe.c
+index fece36e01..cf49e85cc 100644
+--- a/drivers/crypto/safenet/pe.c
++++ b/drivers/crypto/safenet/pe.c
+@@ -107,8 +107,8 @@ struct sx_sa {
+ 	__le32 cmd1;
+ 	__le32 rsvd0[2];
+ 	u8 key[SX_MAX_KEY_SIZE];
+-	__le32 inner[5];
+-	__le32 outer[5];
++	__le32 inner[SX_HASH_WORDS];
++	__le32 outer[SX_HASH_WORDS];
+ 	__le32 proto[4];
+ 	__le32 rsvd1;
+ 	__le32 state;
+@@ -119,7 +119,7 @@ struct sx_sa {
+ struct sx_state {
+ 	u8 iv[SX_MAX_IV_SIZE];
+ 	__le32 hash_count;
+-	__le32 hash[5];
++	__le32 hash[SX_HASH_WORDS];
+ };
+ 
+ struct sx_part {
+@@ -200,6 +200,14 @@ static void sx_pe_ring_write(struct sx_dev *sx, struct sx_op *op)
+ 	sa->cmd1 = cpu_to_le32(op->cmd1);
+ 	if (op->keylen)
+ 		memcpy(sa->key, op->key, op->keylen);
++	if (op->hstate) {
++		unsigned int w;
++
++		for (w = 0; w < SX_HASH_WORDS; w++) {
++			sa->inner[w] = cpu_to_le32(op->hstate[w]);
++			sa->outer[w] = cpu_to_le32(op->hstate[SX_HASH_WORDS + w]);
++		}
++	}
+ 	sa->state = cpu_to_le32(lower_32_bits(sx->state_dma +
+ 					      i * sizeof(*state)));
+ 
+@@ -210,7 +218,7 @@ static void sx_pe_ring_write(struct sx_dev *sx, struct sx_op *op)
+ 	desc->src = cpu_to_le32(lower_32_bits(op->src));
+ 	desc->dst = cpu_to_le32(lower_32_bits(op->dst));
+ 	desc->sa = cpu_to_le32(lower_32_bits(sx->sa_dma + i * sizeof(*sa)));
+-	desc->ctrl = cpu_to_le32(SX_DESC_READY |
++	desc->ctrl = cpu_to_le32(SX_DESC_READY | op->desc_flags |
+ 				 FIELD_PREP(SX_DESC_SA_BUS, SX_BUS_PCI));
+ 	/* Everything else must be visible before the last ready bit */
+ 	dma_wmb();
+@@ -273,6 +281,12 @@ static unsigned int sx_pe_collect(struct sx_dev *sx, struct list_head *done)
+ 		if (op->cmd0 & SX_CMD0_SAVE_IV)
+ 			memcpy(op->saved_iv, sx->state[i].iv,
+ 			       sizeof(op->saved_iv));
++		if (op->cmd0 & SX_CMD0_SAVE_HASH) {
++			unsigned int w;
++
++			for (w = 0; w < SX_HASH_WORDS; w++)
++				op->hash[w] = le32_to_cpu(sx->state[i].hash[w]);
++		}
+ 		op->err = sx_op_check(sx, op);
+ 
+ 		sx->slot[i] = NULL;
+diff --git a/drivers/crypto/safenet/safexcel-1141.h b/drivers/crypto/safenet/safexcel-1141.h
+index 82e9731b5..dae14f872 100644
+--- a/drivers/crypto/safenet/safexcel-1141.h
++++ b/drivers/crypto/safenet/safexcel-1141.h
+@@ -40,6 +40,8 @@ struct sx_state;
+ #define   SX_DEVINFO_REV_1_0		0x10
+ #define   SX_DEVINFO_DES		BIT(8)
+ #define   SX_DEVINFO_AES		BIT(10)
++#define   SX_DEVINFO_MD5		BIT(12)
++#define   SX_DEVINFO_SHA1		BIT(13)
+ #define   SX_DEVINFO_PKEY		BIT(22)
+ #define   SX_DEVINFO_RNG		BIT(23)
+ 
+@@ -53,6 +55,7 @@ struct sx_state;
+ /* SA record, command word 0 */
+ #define SX_CMD0_OP			GENMASK(2, 0)
+ #define   SX_OP_CIPHER			0
++#define   SX_OP_CIPHER_HASH		1
+ #define SX_CMD0_INBOUND			BIT(3)
+ #define SX_CMD0_GROUP			GENMASK(5, 4)
+ #define   SX_GROUP_BASIC		0
+@@ -64,6 +67,8 @@ struct sx_state;
+ #define   SX_CIPHER_AES			3
+ #define   SX_CIPHER_NONE		15
+ #define SX_CMD0_HASH			GENMASK(15, 12)
++#define   SX_HASH_MD5			0
++#define   SX_HASH_SHA1			1
+ #define   SX_HASH_NONE			15
+ #define SX_CMD0_IN_BUS			GENMASK(21, 20)
+ #define SX_CMD0_OUT_BUS			GENMASK(23, 22)
+@@ -71,16 +76,29 @@ struct sx_state;
+ #define   SX_IV_SRC_NONE		0
+ #define   SX_IV_SRC_STATE		2
+ #define SX_CMD0_HASH_SRC		GENMASK(27, 26)
++#define   SX_HASH_SRC_SA		0
+ #define   SX_HASH_SRC_NONE		3
+ #define SX_CMD0_SAVE_IV			BIT(28)
++#define SX_CMD0_SAVE_HASH		BIT(29)
+ 
+ /* SA record, command word 1 */
++#define SX_CMD1_COPY_HEADER		BIT(1)
++#define SX_CMD1_MUTABLE			BIT(5)
+ #define SX_CMD1_STATE_BUS		GENMASK(7, 6)
+ #define SX_CMD1_MODE			GENMASK(9, 8)
+ #define   SX_MODE_CBC			1
++#define SX_CMD1_HMAC			BIT(12)
+ #define SX_CMD1_REV1			BIT(15)
++#define SX_CMD1_HASH_OFFSET		GENMASK(23, 16)
+ #define SX_CMD1_AES_KEYLEN		GENMASK(27, 24)
+ 
++/* Descriptor word 0: hash control bits set by the operation */
++#define SX_DESC_LOAD_HASH		BIT(2)
++#define SX_DESC_FINISH_HASH		BIT(4)
++
++/* Hash state words: inner and outer, five each */
++#define SX_HASH_WORDS			5
++
+ /* Bus selection value for structures and data in host memory */
+ #define SX_BUS_PCI			1
+ 
+@@ -111,12 +129,15 @@ struct sx_dev;
+  * @src: bus address of the input
+  * @dst: bus address of the output
+  * @len: number of bytes to process
++ * @desc_flags: extra descriptor word 0 bits (SX_DESC_*_HASH)
++ * @hstate: HMAC inner then outer state (numeric words), or NULL
+  * @err: result: 0, or a negative error code
+  * @backlogged: the operation was accepted into the backlog
+  * @slot: ring index the operation was given
+  * @result_ctrl: descriptor word 0 as written back by the engine
+  * @result_len: descriptor word 4 as written back by the engine
+  * @saved_iv: state record IV after completion, if SX_CMD0_SAVE_IV was set
++ * @hash: state record hash result (numeric words), if SX_CMD0_SAVE_HASH
+  */
+ struct sx_op {
+ 	struct list_head list;
+@@ -131,12 +152,15 @@ struct sx_op {
+ 	dma_addr_t src;
+ 	dma_addr_t dst;
+ 	u32 len;
++	u32 desc_flags;
++	const u32 *hstate;
+ 	int err;
+ 	bool backlogged;
+ 	unsigned int slot;
+ 	u32 result_ctrl;
+ 	u32 result_len;
+ 	u8 saved_iv[SX_MAX_IV_SIZE];
++	u32 hash[SX_HASH_WORDS];
+ };
+ 
+ /**
+@@ -217,6 +241,11 @@ int sx_rng_probe(struct sx_dev *sx);
+ int sx_pe_probe(struct sx_dev *sx);
+ int sx_pe_submit(struct sx_dev *sx, struct sx_op *op, bool may_backlog);
+ int sx_cipher_register(struct sx_dev *sx);
++int sx_aead_register(struct sx_dev *sx);
++void sx_aead_unregister(void);
++
++/* Device backing the registered algorithms; set while they are registered */
++extern struct sx_dev *sx_crypto_dev;
+ 
+ int sx_buf_map(struct sx_dev *sx, struct sx_buf *buf, struct scatterlist *src,
+ 	       struct scatterlist *dst, unsigned int len, gfp_t gfp);
+-- 
+2.39.5
+

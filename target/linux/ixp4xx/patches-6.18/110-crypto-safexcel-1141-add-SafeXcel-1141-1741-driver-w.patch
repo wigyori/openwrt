@@ -1,0 +1,608 @@
+From 00b54d74bf25cbaef6a109a5acf9032b23b5f651 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 17:29:34 +0100
+Subject: [PATCH 1/4] crypto: safexcel-1141: add SafeXcel-1141/1741 driver with
+ RNG support
+
+The SafeNet SafeXcel-1141 and SafeXcel-1741 are PCI security processors
+(vendor 0x16ae, device 0x1141; the 1741 uses the same device ID and adds
+a public-key unit). They contain a packet engine for bulk ciphers and
+hashes and a hardware random number generator built from two
+free-running ring oscillators, with a comparator that counts an alarm
+whenever the oscillators appear to lock to each other or to an external
+signal.
+
+All registers are 32-bit little-endian words in the BAR0 memory window.
+A device-information register reports the chip revision and which
+engines are present. The RNG is polled: a status register reports when
+a 32-bit output word is valid, and the oscillator frequency can be
+adjusted through a 6-bit field when alarms occur.
+
+Add the driver, in drivers/crypto/safenet/, with RNG support. At probe
+it masks and clears all interrupt sources, keeps bus mastering
+disabled, logs the revision and capabilities, programs the RNG and
+waits (for at most one second) until the output register has changed
+twice, which marks the end of the generator's initialisation. Words
+are read only when the status register reports them valid.
+
+The alarm counter is cleared after every non-zero reading, so that any
+non-zero value means alarms since the last check; the output of such a
+read is discarded. After four consecutive reads with alarms, or any
+alarm right after start-up, the oscillator frequency is re-tuned. A
+setting is accepted only after the alarm count stayed zero over several
+checks with the shortened state timers and once more at normal timer
+speed; the words read meanwhile are discarded. If no alarm-free setting
+is found, the RNG reports errors from then on. A clear engine-level RNG
+enable bit is reported as a diagnostic.
+
+This driver was written from a hardware specification, without access
+to the source code of other drivers for this device.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/Kconfig                 |  12 +
+ drivers/crypto/Makefile                |   1 +
+ drivers/crypto/safenet/Makefile        |   3 +
+ drivers/crypto/safenet/core.c          | 123 ++++++++++
+ drivers/crypto/safenet/rng.c           | 300 +++++++++++++++++++++++++
+ drivers/crypto/safenet/safexcel-1141.h |  65 ++++++
+ 6 files changed, 504 insertions(+)
+ create mode 100644 drivers/crypto/safenet/Makefile
+ create mode 100644 drivers/crypto/safenet/core.c
+ create mode 100644 drivers/crypto/safenet/rng.c
+ create mode 100644 drivers/crypto/safenet/safexcel-1141.h
+
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+index b8c379d80..b106121b3 100644
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -779,6 +779,18 @@ config CRYPTO_DEV_BCM_SPU
+ 
+ source "drivers/crypto/stm32/Kconfig"
+ 
++config CRYPTO_DEV_SAFEXCEL_1141
++	tristate "SafeNet SafeXcel-1141/1741 security processor"
++	depends on PCI
++	depends on HW_RANDOM
++	help
++	  Say Y or M here to support the SafeNet SafeXcel-1141 and
++	  SafeXcel-1741 PCI security processors. The driver supports the
++	  hardware random number generator; the public-key unit is left
++	  idle.
++
++	  If built as a module, it will be called safexcel-1141.
++
+ config CRYPTO_DEV_SAFEXCEL
+ 	tristate "Inside Secure's SafeXcel cryptographic engine driver"
+ 	depends on (OF || PCI || COMPILE_TEST) && HAS_IOMEM
+diff --git a/drivers/crypto/Makefile b/drivers/crypto/Makefile
+index 170e10b18..16db62b03 100644
+--- a/drivers/crypto/Makefile
++++ b/drivers/crypto/Makefile
+@@ -33,6 +33,7 @@ obj-$(CONFIG_CRYPTO_DEV_ROCKCHIP) += rockchip/
+ obj-$(CONFIG_CRYPTO_DEV_S5P) += s5p-sss.o
+ obj-$(CONFIG_CRYPTO_DEV_SA2UL) += sa2ul.o
+ obj-$(CONFIG_CRYPTO_DEV_SAHARA) += sahara.o
++obj-$(CONFIG_CRYPTO_DEV_SAFEXCEL_1141) += safenet/
+ obj-$(CONFIG_CRYPTO_DEV_SL3516) += gemini/
+ obj-y += stm32/
+ obj-$(CONFIG_CRYPTO_DEV_TALITOS) += talitos.o
+diff --git a/drivers/crypto/safenet/Makefile b/drivers/crypto/safenet/Makefile
+new file mode 100644
+index 000000000..805f8e70d
+--- /dev/null
++++ b/drivers/crypto/safenet/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_CRYPTO_DEV_SAFEXCEL_1141) += safexcel-1141.o
++safexcel-1141-y := core.o rng.o
+diff --git a/drivers/crypto/safenet/core.c b/drivers/crypto/safenet/core.c
+new file mode 100644
+index 000000000..78a43bd27
+--- /dev/null
++++ b/drivers/crypto/safenet/core.c
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SafeNet SafeXcel-1141/1741 PCI security processor driver
++ *
++ * Copyright (C) 2026 Zoltan HERPAI <wigyori@uid0.hu>
++ */
++
++#include <linux/bitfield.h>
++#include <linux/device.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/pci.h>
++
++#include "safexcel-1141.h"
++
++#define PCI_VENDOR_ID_SAFENET		0x16ae
++#define PCI_DEVICE_ID_SAFEXCEL_1141	0x1141
++
++/* Mask and acknowledge all interrupt sources. */
++static void sx_quiesce(struct sx_dev *sx)
++{
++	sx_write(sx, SX_INT_ENABLE, 0);
++	sx_write(sx, SX_INT_CLEAR, 0xffffffff);
++}
++
++static void sx_quiesce_action(void *data)
++{
++	sx_quiesce(data);
++}
++
++static const char * const sx_cap_names[32] = {
++	[8] = "des",
++	[9] = "arc4",
++	[10] = "aes",
++	[12] = "md5",
++	[13] = "sha1",
++	[14] = "ripemd",
++	[16] = "deflate",
++	[20] = "sa-ram",
++	[21] = "ext-mem",
++	[22] = "pk",
++	[23] = "rng",
++};
++
++static void sx_log_devinfo(struct sx_dev *sx)
++{
++	u32 info = sx->devinfo;
++	char caps[96] = "";
++	size_t len = 0;
++	unsigned int bit;
++
++	for (bit = 0; bit < ARRAY_SIZE(sx_cap_names); bit++) {
++		if (!(info & BIT(bit)) || !sx_cap_names[bit])
++			continue;
++		len += scnprintf(caps + len, sizeof(caps) - len, " %s",
++				 sx_cap_names[bit]);
++	}
++
++	dev_info(sx->dev, "SafeXcel-%s rev %lu.%lu, capabilities 0x%08x:%s\n",
++		 (info & SX_DEVINFO_PKEY) ? "1741" : "1141",
++		 FIELD_GET(SX_DEVINFO_REV_MAJOR, info),
++		 FIELD_GET(SX_DEVINFO_REV_MINOR, info), info, caps);
++}
++
++static int sx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++{
++	struct device *dev = &pdev->dev;
++	struct sx_dev *sx;
++	int ret;
++
++	sx = devm_kzalloc(dev, sizeof(*sx), GFP_KERNEL);
++	if (!sx)
++		return -ENOMEM;
++	sx->pdev = pdev;
++	sx->dev = dev;
++
++	ret = pcim_enable_device(pdev);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot enable device\n");
++
++	/* The RNG needs no DMA; keep any packet-engine DMA off the bus. */
++	pci_clear_master(pdev);
++
++	if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
++	    pci_resource_len(pdev, 0) < SX_MIN_BAR_LEN)
++		return dev_err_probe(dev, -ENODEV, "unexpected BAR0\n");
++
++	sx->base = pcim_iomap_region(pdev, 0, KBUILD_MODNAME);
++	if (IS_ERR(sx->base))
++		return dev_err_probe(dev, PTR_ERR(sx->base),
++				     "cannot map BAR0\n");
++
++	sx_quiesce(sx);
++	ret = devm_add_action_or_reset(dev, sx_quiesce_action, sx);
++	if (ret)
++		return ret;
++	if (sx_read(sx, SX_INT_MASKED_STATUS))
++		dev_warn(dev, "interrupt status not clear after masking\n");
++
++	sx->devinfo = sx_read(sx, SX_DEVINFO);
++	sx_log_devinfo(sx);
++	if (!(sx->devinfo & SX_DEVINFO_RNG))
++		return dev_err_probe(dev, -ENODEV, "no RNG on this part\n");
++
++	return sx_rng_probe(sx);
++}
++
++static const struct pci_device_id sx_pci_ids[] = {
++	{ PCI_DEVICE(PCI_VENDOR_ID_SAFENET, PCI_DEVICE_ID_SAFEXCEL_1141) },
++	{ }
++};
++MODULE_DEVICE_TABLE(pci, sx_pci_ids);
++
++static struct pci_driver sx_pci_driver = {
++	.name		= KBUILD_MODNAME,
++	.id_table	= sx_pci_ids,
++	.probe		= sx_probe,
++};
++module_pci_driver(sx_pci_driver);
++
++MODULE_DESCRIPTION("SafeNet SafeXcel-1141/1741 security processor driver");
++MODULE_AUTHOR("Zoltan HERPAI <wigyori@uid0.hu>");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/crypto/safenet/rng.c b/drivers/crypto/safenet/rng.c
+new file mode 100644
+index 000000000..efbdcf510
+--- /dev/null
++++ b/drivers/crypto/safenet/rng.c
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SafeNet SafeXcel-1141/1741 hardware random number generator
++ *
++ * The RNG is polled through CPU register accesses; it uses no interrupts
++ * and no DMA.
++ *
++ * Copyright (C) 2026 Zoltan HERPAI <wigyori@uid0.hu>
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/pci.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++
++#include "safexcel-1141.h"
++
++/* RNG registers */
++#define SX_RNG_OUTPUT			0x100
++#define SX_RNG_STATUS			0x104
++#define SX_RNG_CTRL			0x108
++#define   SX_RNG_CTRL_SHORT_TIMERS	BIT(7)
++#define SX_RNG_ALARM_COUNT		0x124
++#define SX_RNG_CONFIG			0x128
++#define   SX_RNG_CONFIG_FREQ		GENMASK(5, 0)
++#define   SX_RNG_CONFIG_DEFAULT		0x834
++
++/* Allowed time for the output to change twice after the start-up writes */
++#define SX_RNG_STARTUP_TIMEOUT_US	USEC_PER_SEC
++/* Allowed time for a single output word to become valid */
++#define SX_RNG_WORD_TIMEOUT_US		5000
++/* Settling time before the alarm count is judged during re-tuning */
++#define SX_RNG_RETUNE_SETTLE_US		50
++/*
++ * Confirmation of a candidate frequency setting: with the shortened timers
++ * on, the alarm count must stay zero at each of SX_RNG_CONFIRM_CHECKS
++ * checks, SX_RNG_CONFIRM_WORDS words apart, and then once more after
++ * SX_RNG_CONFIRM_NORMAL_WORDS words at normal timer speed. All of these
++ * words are discarded. The hardware gives no figure; this is driver policy.
++ */
++#define SX_RNG_CONFIRM_CHECKS		4
++#define SX_RNG_CONFIRM_WORDS		128
++#define SX_RNG_CONFIRM_NORMAL_WORDS	256
++/*
++ * The alarm count is cleared after every check, so any non-zero reading
++ * means alarms since the previous check; such output is discarded. After
++ * this many consecutive reads with alarms, the oscillators are re-tuned.
++ * The hardware defines no threshold; this is driver policy.
++ */
++#define SX_RNG_ALARM_READS		4
++
++static struct sx_dev *sx_rng_to_dev(struct hwrng *hwrng)
++{
++	return container_of(hwrng, struct sx_dev, rng.hwrng);
++}
++
++static int sx_rng_wait_ready(struct sx_dev *sx)
++{
++	u32 status;
++
++	return readl_poll_timeout_atomic(sx->base + SX_RNG_STATUS, status,
++					 !status, 1, SX_RNG_WORD_TIMEOUT_US);
++}
++
++/* Read and discard @count words. Returns 0, or -ETIMEDOUT. */
++static int sx_rng_discard(struct sx_dev *sx, unsigned int count)
++{
++	while (count--) {
++		if (sx_rng_wait_ready(sx))
++			return -ETIMEDOUT;
++		sx_read(sx, SX_RNG_OUTPUT);
++	}
++
++	return 0;
++}
++
++/*
++ * Check whether the current frequency setting is free of alarms. The
++ * shortened state timers must be on. A single zero reading of the alarm
++ * count is not enough, so the setting is watched for a while, first with
++ * the shortened timers and then at normal speed. On return the shortened
++ * timers are off.
++ */
++static bool sx_rng_confirm(struct sx_dev *sx, u32 ctrl)
++{
++	unsigned int i;
++
++	/* Quick check: one word, then a short wait */
++	sx_write(sx, SX_RNG_ALARM_COUNT, 0);
++	if (sx_rng_discard(sx, 1))
++		goto fail;
++	fsleep(SX_RNG_RETUNE_SETTLE_US);
++	if (sx_read(sx, SX_RNG_ALARM_COUNT))
++		goto fail;
++
++	for (i = 0; i < SX_RNG_CONFIRM_CHECKS; i++) {
++		if (sx_rng_discard(sx, SX_RNG_CONFIRM_WORDS))
++			goto fail;
++		if (sx_read(sx, SX_RNG_ALARM_COUNT))
++			goto fail;
++	}
++
++	sx_write(sx, SX_RNG_CTRL, ctrl);
++	if (sx_rng_discard(sx, SX_RNG_CONFIRM_NORMAL_WORDS))
++		return false;
++
++	return !sx_read(sx, SX_RNG_ALARM_COUNT);
++
++fail:
++	sx_write(sx, SX_RNG_CTRL, ctrl);
++	return false;
++}
++
++/*
++ * Try the frequency adjust values one by one until one is found at which
++ * the oscillators raise no alarm. Returns 0 on success. On failure the RNG
++ * is marked as failed and stays so until the driver is bound again.
++ */
++static int sx_rng_retune(struct sx_dev *sx)
++{
++	u32 ctrl, config, freq;
++	unsigned int i;
++	int ret = -EIO;
++
++	ctrl = sx_read(sx, SX_RNG_CTRL) & ~SX_RNG_CTRL_SHORT_TIMERS;
++	config = sx_read(sx, SX_RNG_CONFIG);
++	freq = FIELD_GET(SX_RNG_CONFIG_FREQ, config);
++
++	for (i = 0; i <= SX_RNG_CONFIG_FREQ; i++) {
++		freq = (freq + 1) & SX_RNG_CONFIG_FREQ;
++		config &= ~SX_RNG_CONFIG_FREQ;
++		config |= FIELD_PREP(SX_RNG_CONFIG_FREQ, freq);
++
++		sx_write(sx, SX_RNG_CTRL, ctrl | SX_RNG_CTRL_SHORT_TIMERS);
++		sx_write(sx, SX_RNG_CONFIG, config);
++
++		if (sx_rng_confirm(sx, ctrl)) {
++			ret = 0;
++			break;
++		}
++		cond_resched();
++	}
++
++	sx_write(sx, SX_RNG_CTRL, ctrl);
++	sx_write(sx, SX_RNG_ALARM_COUNT, 0);
++	sx->rng.alarm_reads = 0;
++
++	if (ret) {
++		dev_err(sx->dev, "RNG re-tune failed, no alarm-free setting\n");
++		sx->rng.failed = true;
++	} else {
++		dev_info(sx->dev, "RNG re-tuned, config 0x%08x\n", config);
++	}
++
++	return ret;
++}
++
++/*
++ * Check and clear the alarm counter. Returns true if alarms were raised
++ * since the last check, in which case the caller must discard what it has
++ * read.
++ */
++static bool sx_rng_check_alarms(struct sx_dev *sx)
++{
++	u32 alarms = sx_read(sx, SX_RNG_ALARM_COUNT);
++
++	if (!alarms) {
++		sx->rng.alarm_reads = 0;
++		return false;
++	}
++
++	sx_write(sx, SX_RNG_ALARM_COUNT, 0);
++	dev_warn_ratelimited(sx->dev, "RNG alarm count %u\n", alarms);
++
++	if (++sx->rng.alarm_reads >= SX_RNG_ALARM_READS)
++		sx_rng_retune(sx);
++
++	return true;
++}
++
++static int sx_rng_read(struct hwrng *hwrng, void *data, size_t max, bool wait)
++{
++	struct sx_dev *sx = sx_rng_to_dev(hwrng);
++	u32 *buf = data;
++	size_t words = max / sizeof(u32);
++	size_t n = 0;
++	int ret = 0;
++
++	if (sx->rng.failed)
++		return -EIO;
++
++	while (n < words) {
++		if (sx_read(sx, SX_RNG_STATUS)) {
++			if (!wait)
++				break;
++			if (sx_rng_wait_ready(sx)) {
++				dev_warn_ratelimited(sx->dev,
++						     "RNG output not ready\n");
++				ret = -ETIMEDOUT;
++				break;
++			}
++		}
++		buf[n++] = sx_read(sx, SX_RNG_OUTPUT);
++	}
++
++	if (sx_rng_check_alarms(sx)) {
++		memzero_explicit(buf, n * sizeof(u32));
++		return sx->rng.failed ? -EIO : 0;
++	}
++
++	if (!n)
++		return ret;
++
++	return n * sizeof(u32);
++}
++
++/*
++ * Program the RNG for normal operation and wait until the output register
++ * has changed twice, which marks the end of its internal initialisation.
++ * The status register is not trusted here, as early revisions may report
++ * ready too soon.
++ */
++static int sx_rng_startup(struct sx_dev *sx)
++{
++	ktime_t start, deadline;
++	s64 remaining;
++	u32 ref, val;
++	unsigned int i;
++	int ret;
++
++	sx_write(sx, SX_RNG_CTRL, 0);
++	sx_write(sx, SX_RNG_CONFIG, SX_RNG_CONFIG_DEFAULT);
++	sx_write(sx, SX_RNG_ALARM_COUNT, 0);
++
++	start = ktime_get();
++	deadline = ktime_add_us(start, SX_RNG_STARTUP_TIMEOUT_US);
++	ref = sx_read(sx, SX_RNG_OUTPUT);
++
++	for (i = 0; i < 2; i++) {
++		remaining = ktime_us_delta(deadline, ktime_get());
++		if (remaining <= 0)
++			return -ETIMEDOUT;
++
++		ret = read_poll_timeout(readl, val, val != ref, 20, remaining,
++					false, sx->base + SX_RNG_OUTPUT);
++		if (ret)
++			return ret;
++		ref = val;
++	}
++
++	dev_info(sx->dev, "RNG initialised after %lld us\n",
++		 ktime_us_delta(ktime_get(), start));
++
++	ret = sx_rng_wait_ready(sx);
++	if (ret)
++		return ret;
++
++	sx->rng.alarm_reads = 0;
++	val = sx_read(sx, SX_RNG_ALARM_COUNT);
++	if (val) {
++		dev_warn(sx->dev, "RNG alarm count %u after start-up\n", val);
++		return sx_rng_retune(sx);
++	}
++
++	return 0;
++}
++
++int sx_rng_probe(struct sx_dev *sx)
++{
++	struct device *dev = sx->dev;
++	int ret;
++
++	/* Diagnostic only: the RNG engine enable is expected to be set */
++	if (!(sx_read(sx, SX_ENGINE_ENABLES) & SX_ENGINE_ENABLES_RNG))
++		dev_warn(dev, "RNG engine enable (0x080 bit 17) is clear\n");
++
++	ret = sx_rng_startup(sx);
++	if (ret)
++		return dev_err_probe(dev, ret, "RNG start-up failed\n");
++
++	sx->rng.hwrng.name = devm_kasprintf(dev, GFP_KERNEL, "%s-%s",
++					    KBUILD_MODNAME,
++					    pci_name(sx->pdev));
++	if (!sx->rng.hwrng.name)
++		return -ENOMEM;
++	sx->rng.hwrng.read = sx_rng_read;
++
++	ret = devm_hwrng_register(dev, &sx->rng.hwrng);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot register hwrng\n");
++
++	dev_info(dev, "RNG registered as %s\n", sx->rng.hwrng.name);
++
++	return 0;
++}
+diff --git a/drivers/crypto/safenet/safexcel-1141.h b/drivers/crypto/safenet/safexcel-1141.h
+new file mode 100644
+index 000000000..f92c5b447
+--- /dev/null
++++ b/drivers/crypto/safenet/safexcel-1141.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * SafeNet SafeXcel-1141/1741 PCI security processor driver
++ *
++ * Copyright (C) 2026 Zoltan HERPAI <wigyori@uid0.hu>
++ */
++
++#ifndef _SAFEXCEL_1141_H_
++#define _SAFEXCEL_1141_H_
++
++#include <linux/bits.h>
++#include <linux/hw_random.h>
++#include <linux/io.h>
++#include <linux/types.h>
++
++struct device;
++struct pci_dev;
++
++/* Engine enables */
++#define SX_ENGINE_ENABLES		0x080
++#define   SX_ENGINE_ENABLES_RNG		BIT(17)
++
++/* Device information / capabilities */
++#define SX_DEVINFO			0x088
++#define   SX_DEVINFO_REV_MINOR		GENMASK(3, 0)
++#define   SX_DEVINFO_REV_MAJOR		GENMASK(7, 4)
++#define   SX_DEVINFO_PKEY		BIT(22)
++#define   SX_DEVINFO_RNG		BIT(23)
++
++/* Interrupt block */
++#define SX_INT_MASKED_STATUS		0x0a4	/* read */
++#define SX_INT_CLEAR			0x0a4	/* write 1s to clear */
++#define SX_INT_ENABLE			0x0a8
++
++/* Highest register offset used by this driver, plus one word */
++#define SX_MIN_BAR_LEN			0x140
++
++struct sx_rng {
++	struct hwrng hwrng;
++	unsigned int alarm_reads;
++	bool failed;
++};
++
++struct sx_dev {
++	struct pci_dev *pdev;
++	struct device *dev;
++	void __iomem *base;
++	u32 devinfo;
++
++	struct sx_rng rng;
++};
++
++static inline u32 sx_read(struct sx_dev *sx, unsigned int reg)
++{
++	return readl(sx->base + reg);
++}
++
++static inline void sx_write(struct sx_dev *sx, unsigned int reg, u32 val)
++{
++	writel(val, sx->base + reg);
++}
++
++int sx_rng_probe(struct sx_dev *sx);
++
++#endif /* _SAFEXCEL_1141_H_ */
+-- 
+2.39.5
+

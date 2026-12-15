@@ -532,6 +532,30 @@ endef
 
 $(eval $(call KernelPackage,crypto-hw-safexcel))
 
+define KernelPackage/crypto-hw-safexcel-1141
+  TITLE:=SafeNet SafeXcel-1141/1741 crypto accelerator and RNG
+  DEPENDS:=@PCI_SUPPORT @TARGET_ixp4xx +kmod-random-core \
+	+kmod-crypto-manager +kmod-crypto-cbc +kmod-crypto-des \
+	+kmod-crypto-authenc +kmod-crypto-hmac +kmod-crypto-md5 \
+	+kmod-crypto-sha1
+  KCONFIG:= \
+	CONFIG_CRYPTO_HW=y \
+	CONFIG_CRYPTO_DEV_SAFEXCEL_1141
+  FILES:=$(LINUX_DIR)/drivers/crypto/safenet/safexcel-1141.ko
+  AUTOLOAD:=$(call AutoProbe,safexcel-1141)
+  $(call AddDepends/crypto)
+endef
+
+define KernelPackage/crypto-hw-safexcel-1141/description
+ Driver for the SafeNet SafeXcel-1141 and SafeXcel-1741 PCI security
+ processors: hardware RNG, CBC-mode AES, DES and 3DES, and their
+ HMAC-SHA1 and HMAC-MD5 authenc combinations for IPsec, on the packet
+ engine. The software implementations serve as fallback for layouts
+ the engine cannot take.
+endef
+
+$(eval $(call KernelPackage,crypto-hw-safexcel-1141))
+
 
 define KernelPackage/crypto-hw-talitos
   TITLE:=Freescale integrated security engine (SEC) driver

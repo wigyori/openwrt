@@ -1,0 +1,691 @@
+From 65b876e7da76240fb0ca5938c0f2ac42a0a246fe Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Tue, 15 Dec 2026 17:30:04 +0100
+Subject: [PATCH 3/4] crypto: safexcel-1141: add CBC-mode AES, DES and 3DES
+ skciphers
+
+Register cbc(aes), cbc(des3_ede) and cbc(des) as asynchronous skciphers
+backed by the packet engine, at priority 300, for the ciphers the
+device-information register reports. 3DES is only offered when its
+engine enable bit is set.
+
+Each request is one engine operation with bypass 0 and the "zero" pad
+method, the key in the SA record and the IV in the state record. The
+engine takes contiguous buffers only, so the data handling lives in a
+small helper (buf.c):
+- when the source and the destination each lie in the first scatterlist
+  entry and start on a 32-bit boundary, they are mapped directly
+  (in place when they are the same list);
+- otherwise the data is copied through a kmalloc'ed bounce buffer,
+  processed in place and copied back.
+Requests longer than the engine's 20-bit length field go to a software
+fallback. Lengths that are not a multiple of the block size are rejected
+with -EINVAL; empty requests complete at once.
+
+The fallback is allocated as the generic C implementation by driver
+name (cbc(aes-generic), cbc(des3_ede-generic), cbc(des-generic)) first,
+and only if that fails by algorithm name: a lookup by algorithm name
+alone can pick another hardware driver, and the allocation fails with
+-ELIBBAD if that driver did not pass its self-tests. If no fallback can
+be had, the transform is still initialised and this is logged once;
+only the over-long requests then fail with -EOPNOTSUPP.
+
+The engine's IV write-back is not relied on. The output IV is computed
+on the host: the last ciphertext block of the output after encryption,
+and the last block of the input, saved before submission because an
+in-place operation overwrites it, after decryption.
+
+The first device that probes provides the algorithms; further devices
+only provide their RNG.
+
+This driver was written from a hardware specification, without access
+to the source code of other drivers for this device.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ drivers/crypto/Kconfig                 |   8 +-
+ drivers/crypto/safenet/Makefile        |   2 +-
+ drivers/crypto/safenet/buf.c           | 114 +++++++
+ drivers/crypto/safenet/cipher.c        | 405 +++++++++++++++++++++++++
+ drivers/crypto/safenet/core.c          |   3 +
+ drivers/crypto/safenet/safexcel-1141.h |  26 ++
+ 6 files changed, 554 insertions(+), 4 deletions(-)
+ create mode 100644 drivers/crypto/safenet/buf.c
+ create mode 100644 drivers/crypto/safenet/cipher.c
+
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+index 65b9d9181..27f4df8e6 100644
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -783,11 +783,13 @@ config CRYPTO_DEV_SAFEXCEL_1141
+ 	tristate "SafeNet SafeXcel-1141/1741 security processor"
+ 	depends on PCI
+ 	depends on HW_RANDOM
++	select CRYPTO_LIB_DES
++	select CRYPTO_SKCIPHER
+ 	help
+ 	  Say Y or M here to support the SafeNet SafeXcel-1141 and
+-	  SafeXcel-1741 PCI security processors. The hardware random number
+-	  generator is supported, and the packet engine is brought up and
+-	  checked; the public-key unit is left idle.
++	  SafeXcel-1741 PCI security processors. The driver offers the
++	  hardware random number generator and CBC-mode AES, DES and 3DES
++	  on the packet engine; the public-key unit is left idle.
+ 
+ 	  If built as a module, it will be called safexcel-1141.
+ 
+diff --git a/drivers/crypto/safenet/Makefile b/drivers/crypto/safenet/Makefile
+index ada241bd0..bcb418311 100644
+--- a/drivers/crypto/safenet/Makefile
++++ b/drivers/crypto/safenet/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_CRYPTO_DEV_SAFEXCEL_1141) += safexcel-1141.o
+-safexcel-1141-y := core.o pe.o rng.o
++safexcel-1141-y := buf.o cipher.o core.o pe.o rng.o
+diff --git a/drivers/crypto/safenet/buf.c b/drivers/crypto/safenet/buf.c
+new file mode 100644
+index 000000000..212c21eba
+--- /dev/null
++++ b/drivers/crypto/safenet/buf.c
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SafeNet SafeXcel-1141/1741: data buffers for packet-engine operations
++ *
++ * The engine is given contiguous source and destination buffers. When
++ * the data lies in the first scatterlist entry and starts on a 32-bit
++ * boundary it is mapped directly; otherwise it is copied into a bounce
++ * buffer that is processed in place.
++ *
++ * Copyright (C) 2026 Zoltan HERPAI <wigyori@uid0.hu>
++ */
++
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <crypto/scatterwalk.h>
++
++#include "safexcel-1141.h"
++
++static bool sx_buf_sg_direct(struct scatterlist *sg, unsigned int len)
++{
++	return sg->length >= len && IS_ALIGNED(sg->offset, 4);
++}
++
++/* Map exactly the bytes the engine accesses */
++static dma_addr_t sx_buf_map_sg(struct device *dev, struct scatterlist *sg,
++				unsigned int len, enum dma_data_direction dir)
++{
++	return dma_map_page(dev, sg_page(sg), sg->offset, len, dir);
++}
++
++/**
++ * sx_buf_map() - prepare @len bytes of @src and @dst for the engine
++ * @sx: device
++ * @buf: buffer state, filled in
++ * @src: source scatterlist
++ * @dst: destination scatterlist, may equal @src
++ * @len: number of bytes the engine reads from @src and writes to @dst
++ * @gfp: allocation flags for a bounce buffer
++ *
++ * On success, @buf->src_dma and @buf->dst_dma are the bus addresses to
++ * give to the engine. After completion, call sx_buf_unmap(), then copy
++ * the output from @buf->bounce to @dst if a bounce buffer is in use, then
++ * call sx_buf_free().
++ */
++int sx_buf_map(struct sx_dev *sx, struct sx_buf *buf, struct scatterlist *src,
++	       struct scatterlist *dst, unsigned int len, gfp_t gfp)
++{
++	struct device *dev = sx->dev;
++
++	buf->bounce = NULL;
++	buf->len = len;
++	buf->inplace = src == dst;
++
++	if (sx_buf_sg_direct(src, len) && sx_buf_sg_direct(dst, len)) {
++		if (buf->inplace) {
++			buf->src_dma = sx_buf_map_sg(dev, src, len,
++						     DMA_BIDIRECTIONAL);
++			if (dma_mapping_error(dev, buf->src_dma))
++				return -ENOMEM;
++			buf->dst_dma = buf->src_dma;
++			return 0;
++		}
++
++		buf->src_dma = sx_buf_map_sg(dev, src, len, DMA_TO_DEVICE);
++		if (dma_mapping_error(dev, buf->src_dma))
++			return -ENOMEM;
++		buf->dst_dma = sx_buf_map_sg(dev, dst, len, DMA_FROM_DEVICE);
++		if (dma_mapping_error(dev, buf->dst_dma)) {
++			dma_unmap_page(dev, buf->src_dma, len, DMA_TO_DEVICE);
++			return -ENOMEM;
++		}
++		return 0;
++	}
++
++	buf->bounce = kmalloc(len, gfp);
++	if (!buf->bounce)
++		return -ENOMEM;
++	memcpy_from_sglist(buf->bounce, src, 0, len);
++
++	buf->bounce_dma = dma_map_single(dev, buf->bounce, len,
++					 DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(dev, buf->bounce_dma)) {
++		kfree_sensitive(buf->bounce);
++		buf->bounce = NULL;
++		return -ENOMEM;
++	}
++	buf->src_dma = buf->bounce_dma;
++	buf->dst_dma = buf->bounce_dma;
++
++	return 0;
++}
++
++void sx_buf_unmap(struct sx_dev *sx, struct sx_buf *buf)
++{
++	struct device *dev = sx->dev;
++
++	if (buf->bounce) {
++		dma_unmap_single(dev, buf->bounce_dma, buf->len,
++				 DMA_BIDIRECTIONAL);
++	} else if (buf->inplace) {
++		dma_unmap_page(dev, buf->src_dma, buf->len, DMA_BIDIRECTIONAL);
++	} else {
++		dma_unmap_page(dev, buf->src_dma, buf->len, DMA_TO_DEVICE);
++		dma_unmap_page(dev, buf->dst_dma, buf->len, DMA_FROM_DEVICE);
++	}
++}
++
++void sx_buf_free(struct sx_buf *buf)
++{
++	kfree_sensitive(buf->bounce);
++	buf->bounce = NULL;
++}
+diff --git a/drivers/crypto/safenet/cipher.c b/drivers/crypto/safenet/cipher.c
+new file mode 100644
+index 000000000..2fd859d1d
+--- /dev/null
++++ b/drivers/crypto/safenet/cipher.c
+@@ -0,0 +1,405 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SafeNet SafeXcel-1141/1741: DES, 3DES and AES in CBC mode
++ *
++ * Each request is one engine operation on contiguous buffers. When the
++ * source or destination is not a single 32-bit aligned scatterlist entry,
++ * the data goes through a bounce buffer. Requests longer than the engine's
++ * length field are passed to a software fallback. The IV for the next
++ * request is taken on the host: the last ciphertext block of the output
++ * after encryption, and of the input (saved before an in-place operation
++ * overwrites it) after decryption.
++ *
++ * Copyright (C) 2026 Zoltan HERPAI <wigyori@uid0.hu>
++ */
++
++#include <linux/bitfield.h>
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <crypto/aes.h>
++#include <crypto/internal/des.h>
++#include <crypto/internal/skcipher.h>
++#include <crypto/scatterwalk.h>
++
++#include "safexcel-1141.h"
++
++#define SX_CRA_PRIORITY		300
++
++struct sx_cipher_alg {
++	struct skcipher_alg alg;
++	u32 cipher;
++	u32 devinfo;
++	bool registered;
++};
++
++struct sx_cipher_ctx {
++	struct sx_dev *sx;
++	struct crypto_skcipher *fallback;
++	u32 cipher;
++	u32 aes_klen;
++	unsigned int keylen;
++	u8 key[SX_MAX_KEY_SIZE];
++};
++
++struct sx_cipher_req {
++	struct sx_op op;
++	struct skcipher_request *req;
++	struct sx_buf buf;
++	bool encrypt;
++	u8 last[SX_MAX_IV_SIZE];
++	/* Must be last: followed by the fallback's request context */
++	struct skcipher_request fallback_req;
++};
++
++/* The algorithms are backed by the first device that registers them */
++static DEFINE_MUTEX(sx_cipher_mutex);
++static struct sx_dev *sx_crypto_dev;
++
++static struct sx_cipher_alg *sx_cipher_alg_of(struct crypto_skcipher *tfm)
++{
++	return container_of(crypto_skcipher_alg(tfm), struct sx_cipher_alg,
++			    alg);
++}
++
++static int sx_cipher_setkey(struct crypto_skcipher *tfm, const u8 *key,
++			    unsigned int keylen)
++{
++	struct sx_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
++	int ret;
++
++	switch (ctx->cipher) {
++	case SX_CIPHER_AES:
++		ret = aes_check_keylen(keylen);
++		/* 2, 3 or 4 for 128, 192 or 256 bits */
++		ctx->aes_klen = keylen / 8;
++		break;
++	case SX_CIPHER_3DES:
++		ret = verify_skcipher_des3_key(tfm, key);
++		ctx->aes_klen = 0;
++		break;
++	default:
++		ret = verify_skcipher_des_key(tfm, key);
++		ctx->aes_klen = 0;
++		break;
++	}
++	if (ret)
++		return ret;
++
++	if (ctx->fallback) {
++		crypto_skcipher_clear_flags(ctx->fallback, CRYPTO_TFM_REQ_MASK);
++		crypto_skcipher_set_flags(ctx->fallback,
++					  crypto_skcipher_get_flags(tfm) &
++					  CRYPTO_TFM_REQ_MASK);
++		ret = crypto_skcipher_setkey(ctx->fallback, key, keylen);
++		if (ret)
++			return ret;
++	}
++
++	memcpy(ctx->key, key, keylen);
++	ctx->keylen = keylen;
++
++	return 0;
++}
++
++static void sx_cipher_done(struct sx_dev *sx, struct sx_op *op)
++{
++	struct sx_cipher_req *rctx = container_of(op, struct sx_cipher_req,
++						  op);
++	struct skcipher_request *req = rctx->req;
++	unsigned int ivsize = crypto_skcipher_ivsize(crypto_skcipher_reqtfm(req));
++	unsigned int len = req->cryptlen;
++	void *bounce = rctx->buf.bounce;
++	int err = op->err;
++
++	sx_buf_unmap(sx, &rctx->buf);
++
++	if (!err) {
++		if (bounce)
++			memcpy_to_sglist(req->dst, 0, bounce, len);
++
++		/* Next IV: the last ciphertext block */
++		if (!rctx->encrypt)
++			memcpy(req->iv, rctx->last, ivsize);
++		else if (bounce)
++			memcpy(req->iv, bounce + len - ivsize, ivsize);
++		else
++			memcpy_from_sglist(req->iv, req->dst, len - ivsize,
++					   ivsize);
++	}
++
++	sx_buf_free(&rctx->buf);
++	skcipher_request_complete(req, err);
++}
++
++static int sx_cipher_fallback(struct skcipher_request *req, bool encrypt)
++{
++	struct sx_cipher_ctx *ctx = crypto_skcipher_ctx(crypto_skcipher_reqtfm(req));
++	struct sx_cipher_req *rctx = skcipher_request_ctx(req);
++	struct skcipher_request *subreq = &rctx->fallback_req;
++
++	if (!ctx->fallback) {
++		dev_warn_ratelimited(ctx->sx->dev,
++				     "no software fallback for a %u-byte request\n",
++				     req->cryptlen);
++		return -EOPNOTSUPP;
++	}
++
++	skcipher_request_set_tfm(subreq, ctx->fallback);
++	skcipher_request_set_callback(subreq, req->base.flags,
++				      req->base.complete, req->base.data);
++	skcipher_request_set_crypt(subreq, req->src, req->dst, req->cryptlen,
++				   req->iv);
++
++	return encrypt ? crypto_skcipher_encrypt(subreq) :
++			 crypto_skcipher_decrypt(subreq);
++}
++
++static int sx_cipher_crypt(struct skcipher_request *req, bool encrypt)
++{
++	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
++	struct sx_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
++	struct sx_cipher_req *rctx = skcipher_request_ctx(req);
++	unsigned int ivsize = crypto_skcipher_ivsize(tfm);
++	struct sx_op *op = &rctx->op;
++	struct sx_dev *sx = ctx->sx;
++	gfp_t gfp;
++	int ret;
++
++	if (!req->cryptlen)
++		return 0;
++	if (!IS_ALIGNED(req->cryptlen, crypto_skcipher_blocksize(tfm)))
++		return -EINVAL;
++	if (req->cryptlen > SX_MAX_LEN)
++		return sx_cipher_fallback(req, encrypt);
++
++	rctx->req = req;
++	rctx->encrypt = encrypt;
++
++	/* An in-place decryption overwrites the next IV: save it first */
++	if (!encrypt)
++		memcpy_from_sglist(rctx->last, req->src,
++				   req->cryptlen - ivsize, ivsize);
++
++	gfp = (req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP) ? GFP_KERNEL :
++							     GFP_ATOMIC;
++	ret = sx_buf_map(sx, &rctx->buf, req->src, req->dst, req->cryptlen,
++			 gfp);
++	if (ret)
++		return ret;
++
++	op->areq = &req->base;
++	op->done = sx_cipher_done;
++	op->cmd0 = FIELD_PREP(SX_CMD0_OP, SX_OP_CIPHER) |
++		   FIELD_PREP(SX_CMD0_GROUP, SX_GROUP_BASIC) |
++		   FIELD_PREP(SX_CMD0_PAD, SX_PAD_ZERO) |
++		   FIELD_PREP(SX_CMD0_CIPHER, ctx->cipher) |
++		   FIELD_PREP(SX_CMD0_HASH, SX_HASH_NONE) |
++		   FIELD_PREP(SX_CMD0_IN_BUS, SX_BUS_PCI) |
++		   FIELD_PREP(SX_CMD0_OUT_BUS, SX_BUS_PCI) |
++		   FIELD_PREP(SX_CMD0_IV_SRC, SX_IV_SRC_STATE) |
++		   FIELD_PREP(SX_CMD0_HASH_SRC, SX_HASH_SRC_NONE);
++	if (!encrypt)
++		op->cmd0 |= SX_CMD0_INBOUND;
++	op->cmd1 = FIELD_PREP(SX_CMD1_STATE_BUS, SX_BUS_PCI) |
++		   FIELD_PREP(SX_CMD1_MODE, SX_MODE_CBC) |
++		   SX_CMD1_REV1 |
++		   FIELD_PREP(SX_CMD1_AES_KEYLEN, ctx->aes_klen);
++	op->src = rctx->buf.src_dma;
++	op->dst = rctx->buf.dst_dma;
++	op->key = ctx->key;
++	op->keylen = ctx->keylen;
++	op->iv = req->iv;
++	op->ivlen = ivsize;
++	op->len = req->cryptlen;
++
++	ret = sx_pe_submit(sx, op, req->base.flags &
++			   CRYPTO_TFM_REQ_MAY_BACKLOG);
++	if (ret != -EINPROGRESS && ret != -EBUSY) {
++		sx_buf_unmap(sx, &rctx->buf);
++		sx_buf_free(&rctx->buf);
++	}
++
++	return ret;
++}
++
++static int sx_cipher_encrypt(struct skcipher_request *req)
++{
++	return sx_cipher_crypt(req, true);
++}
++
++static int sx_cipher_decrypt(struct skcipher_request *req)
++{
++	return sx_cipher_crypt(req, false);
++}
++
++/*
++ * Prefer the generic C implementation as fallback: another hardware
++ * driver found by name may be unusable (e.g. failed its self-tests).
++ */
++static const char *sx_cipher_generic_name(u32 cipher)
++{
++	switch (cipher) {
++	case SX_CIPHER_AES:
++		return "cbc(aes-generic)";
++	case SX_CIPHER_3DES:
++		return "cbc(des3_ede-generic)";
++	default:
++		return "cbc(des-generic)";
++	}
++}
++
++static int sx_cipher_init(struct crypto_skcipher *tfm)
++{
++	struct sx_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
++	struct crypto_skcipher *fallback;
++	unsigned int reqsize = sizeof(struct sx_cipher_req);
++
++	ctx->sx = sx_crypto_dev;
++	ctx->cipher = sx_cipher_alg_of(tfm)->cipher;
++
++	fallback = crypto_alloc_skcipher(sx_cipher_generic_name(ctx->cipher),
++					 0, CRYPTO_ALG_NEED_FALLBACK);
++	if (IS_ERR(fallback))
++		fallback = crypto_alloc_skcipher(crypto_tfm_alg_name(&tfm->base),
++						 0, CRYPTO_ALG_NEED_FALLBACK);
++	if (IS_ERR(fallback)) {
++		/* Only requests the engine cannot take need it */
++		dev_warn_once(ctx->sx->dev,
++			      "no software fallback for %s (%ld)\n",
++			      crypto_tfm_alg_name(&tfm->base),
++			      PTR_ERR(fallback));
++		fallback = NULL;
++	} else {
++		reqsize += crypto_skcipher_reqsize(fallback);
++	}
++
++	ctx->fallback = fallback;
++	crypto_skcipher_set_reqsize(tfm, reqsize);
++
++	return 0;
++}
++
++static void sx_cipher_exit(struct crypto_skcipher *tfm)
++{
++	struct sx_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
++
++	if (ctx->fallback)
++		crypto_free_skcipher(ctx->fallback);
++	memzero_explicit(ctx->key, sizeof(ctx->key));
++}
++
++#define SX_CIPHER_ALG(_name, _drv, _cipher, _devinfo, _bs, _iv, _min, _max) \
++	{								\
++		.cipher = _cipher,					\
++		.devinfo = _devinfo,					\
++		.alg = {						\
++			.base = {					\
++				.cra_name = _name,			\
++				.cra_driver_name = _drv,		\
++				.cra_priority = SX_CRA_PRIORITY,	\
++				.cra_flags = CRYPTO_ALG_ASYNC |		\
++					CRYPTO_ALG_KERN_DRIVER_ONLY |	\
++					CRYPTO_ALG_NEED_FALLBACK |	\
++					CRYPTO_ALG_ALLOCATES_MEMORY,	\
++				.cra_blocksize = _bs,			\
++				.cra_ctxsize =				\
++					sizeof(struct sx_cipher_ctx),	\
++				.cra_module = THIS_MODULE,		\
++			},						\
++			.min_keysize = _min,				\
++			.max_keysize = _max,				\
++			.ivsize = _iv,					\
++			.setkey = sx_cipher_setkey,			\
++			.encrypt = sx_cipher_encrypt,			\
++			.decrypt = sx_cipher_decrypt,			\
++			.init = sx_cipher_init,				\
++			.exit = sx_cipher_exit,				\
++		},							\
++	}
++
++static struct sx_cipher_alg sx_cipher_algs[] = {
++	SX_CIPHER_ALG("cbc(aes)", "cbc-aes-safexcel1141", SX_CIPHER_AES,
++		      SX_DEVINFO_AES, AES_BLOCK_SIZE, AES_BLOCK_SIZE,
++		      AES_MIN_KEY_SIZE, AES_MAX_KEY_SIZE),
++	SX_CIPHER_ALG("cbc(des3_ede)", "cbc-des3_ede-safexcel1141",
++		      SX_CIPHER_3DES, SX_DEVINFO_DES, DES3_EDE_BLOCK_SIZE,
++		      DES3_EDE_BLOCK_SIZE, DES3_EDE_KEY_SIZE, DES3_EDE_KEY_SIZE),
++	SX_CIPHER_ALG("cbc(des)", "cbc-des-safexcel1141", SX_CIPHER_DES,
++		      SX_DEVINFO_DES, DES_BLOCK_SIZE, DES_BLOCK_SIZE,
++		      DES_KEY_SIZE, DES_KEY_SIZE),
++};
++
++static void sx_cipher_unregister_all(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(sx_cipher_algs); i++) {
++		if (!sx_cipher_algs[i].registered)
++			continue;
++		crypto_unregister_skcipher(&sx_cipher_algs[i].alg);
++		sx_cipher_algs[i].registered = false;
++	}
++}
++
++static void sx_cipher_unregister(void *data)
++{
++	struct sx_dev *sx = data;
++
++	mutex_lock(&sx_cipher_mutex);
++	if (sx_crypto_dev == sx) {
++		sx_cipher_unregister_all();
++		sx_crypto_dev = NULL;
++	}
++	mutex_unlock(&sx_cipher_mutex);
++}
++
++int sx_cipher_register(struct sx_dev *sx)
++{
++	struct sx_cipher_alg *alg;
++	unsigned int i, n = 0;
++	int ret = 0;
++
++	mutex_lock(&sx_cipher_mutex);
++	if (sx_crypto_dev) {
++		dev_info(sx->dev, "algorithms already provided by %s\n",
++			 dev_name(sx_crypto_dev->dev));
++		goto out;
++	}
++	sx_crypto_dev = sx;
++
++	for (i = 0; i < ARRAY_SIZE(sx_cipher_algs); i++) {
++		alg = &sx_cipher_algs[i];
++		if (!(sx->devinfo & alg->devinfo))
++			continue;
++		if (alg->cipher == SX_CIPHER_3DES &&
++		    !(sx_read(sx, SX_ENGINE_ENABLES) & SX_ENGINE_ENABLES_3DES)) {
++			dev_warn(sx->dev, "3DES disabled in 0x080, not registered\n");
++			continue;
++		}
++
++		ret = crypto_register_skcipher(&alg->alg);
++		if (ret) {
++			dev_err(sx->dev, "cannot register %s: %d\n",
++				alg->alg.base.cra_driver_name, ret);
++			sx_cipher_unregister_all();
++			sx_crypto_dev = NULL;
++			goto out;
++		}
++		alg->registered = true;
++		n++;
++	}
++	dev_info(sx->dev, "%u skcipher algorithms registered\n", n);
++
++out:
++	mutex_unlock(&sx_cipher_mutex);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(sx->dev, sx_cipher_unregister, sx);
++}
+diff --git a/drivers/crypto/safenet/core.c b/drivers/crypto/safenet/core.c
+index a5d75ecf7..30764e53d 100644
+--- a/drivers/crypto/safenet/core.c
++++ b/drivers/crypto/safenet/core.c
+@@ -132,6 +132,9 @@ static int sx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 		return dev_err_probe(dev, -ENODEV, "nothing to drive\n");
+ 	}
+ 
++	if (pe)
++		return sx_cipher_register(sx);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/crypto/safenet/safexcel-1141.h b/drivers/crypto/safenet/safexcel-1141.h
+index 771d7b33f..82e9731b5 100644
+--- a/drivers/crypto/safenet/safexcel-1141.h
++++ b/drivers/crypto/safenet/safexcel-1141.h
+@@ -9,6 +9,7 @@
+ #define _SAFEXCEL_1141_H_
+ 
+ #include <linux/atomic.h>
++#include <linux/gfp_types.h>
+ #include <linux/bits.h>
+ #include <linux/hw_random.h>
+ #include <linux/io.h>
+@@ -20,6 +21,7 @@
+ struct crypto_async_request;
+ struct device;
+ struct pci_dev;
++struct scatterlist;
+ struct sx_desc;
+ struct sx_part;
+ struct sx_sa;
+@@ -137,6 +139,24 @@ struct sx_op {
+ 	u8 saved_iv[SX_MAX_IV_SIZE];
+ };
+ 
++/**
++ * struct sx_buf - data buffer state of one operation
++ * @bounce: bounce buffer, or NULL when the data is mapped directly
++ * @bounce_dma: bus address of @bounce
++ * @src_dma: bus address of the input
++ * @dst_dma: bus address of the output
++ * @len: number of bytes mapped
++ * @inplace: source and destination are the same scatterlist
++ */
++struct sx_buf {
++	void *bounce;
++	dma_addr_t bounce_dma;
++	dma_addr_t src_dma;
++	dma_addr_t dst_dma;
++	unsigned int len;
++	bool inplace;
++};
++
+ struct sx_rng {
+ 	struct hwrng hwrng;
+ 	unsigned int alarm_reads;
+@@ -196,5 +216,11 @@ static inline void sx_write(struct sx_dev *sx, unsigned int reg, u32 val)
+ int sx_rng_probe(struct sx_dev *sx);
+ int sx_pe_probe(struct sx_dev *sx);
+ int sx_pe_submit(struct sx_dev *sx, struct sx_op *op, bool may_backlog);
++int sx_cipher_register(struct sx_dev *sx);
++
++int sx_buf_map(struct sx_dev *sx, struct sx_buf *buf, struct scatterlist *src,
++	       struct scatterlist *dst, unsigned int len, gfp_t gfp);
++void sx_buf_unmap(struct sx_dev *sx, struct sx_buf *buf);
++void sx_buf_free(struct sx_buf *buf);
+ 
+ #endif /* _SAFEXCEL_1141_H_ */
+-- 
+2.39.5
+
