@@ -249,3 +249,28 @@ Signed-off-by: Linus Walleij <linus.walleij@linaro.org>
  			label = "gw2358:green:LED";
  			gpios = <&pld1 0 GPIO_ACTIVE_LOW>;
  			default-state = "on";
+--- a/arch/arm/boot/dts/intel/ixp/intel-ixp42x-snapgear-sg580.dts
++++ b/arch/arm/boot/dts/intel/ixp/intel-ixp42x-snapgear-sg580.dts
+@@ -30,6 +30,10 @@
+ 	};
+ 
+ 	aliases {
++		led-boot = &led_status;
++		led-failsafe = &led_status;
++		led-running = &led_status;
++		led-upgrade = &led_status;
+ 		serial0 = &uart0;
+ 	};
+ 
+@@ -60,9 +64,9 @@
+ 	leds {
+ 		compatible = "gpio-leds";
+ 
+-		led-0 {
++		led_status: led-0 {
+ 			/* D2 */
+-			function = LED_FUNCTION_STATUS;
++			label = "sg580:green:status";
+ 			color = <LED_COLOR_ID_GREEN>;
+ 			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+ 			default-state = "on";
