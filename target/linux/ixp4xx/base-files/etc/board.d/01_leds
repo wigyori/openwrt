@@ -1,0 +1,17 @@
+
+. /lib/functions/uci-defaults.sh
+
+board=$(board_name)
+
+board_config_update
+
+case "$(board_name)" in
+snapgear,sg580)
+	ucidef_set_led_netdev "lan" "LAN" "green:lan-1" "eth0"
+	ucidef_set_led_netdev "wan" "WAN" "green:wan-2" "eth1"
+	;;
+esac
+
+board_config_flush
+
+exit 0
