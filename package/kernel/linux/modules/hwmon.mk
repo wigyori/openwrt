@@ -757,6 +757,21 @@ endef
 
 $(eval $(call KernelPackage,hwmon-w83627ehf))
 
+define KernelPackage/hwmon-w83781d
+  TITLE:=Winbond W83781D, W83782D, W83783S, Asus AS99127F monitoring support
+  KCONFIG:=CONFIG_SENSORS_W83781D
+  FILES:=$(LINUX_DIR)/drivers/hwmon/w83781d.ko
+  AUTOLOAD:=$(call AutoProbe,w83781d)
+  $(call AddDepends/hwmon,+kmod-i2c-core +kmod-hwmon-vid)
+endef
+
+define KernelPackage/hwmon-w83781d/description
+ Kernel module for the Winbond W83781D, W83782D and W83783S and the
+ Asus AS99127F hardware monitoring chips
+endef
+
+$(eval $(call KernelPackage,hwmon-w83781d))
+
 
 define KernelPackage/hwmon-w83627hf
   TITLE:=Winbond W83627HF monitoring support
