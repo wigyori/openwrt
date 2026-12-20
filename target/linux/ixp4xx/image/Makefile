@@ -12,17 +12,6 @@ define Build/linksys-ixp425-image
 	mv $@.new $@
 endef
 
-define Build/freecom-image
-	mkdir -p $@.tmptar
-	# Add kernel
-	cp $@ $@.tmptar/zImage
-	cd $@.tmptar && $(TAR) -c -j -f $@.new --sort=name --numeric-owner --owner=0 --group=0 --mode=go-w \
-		$(if $(SOURCE_DATE_EPOCH),--mtime="@$(SOURCE_DATE_EPOCH)") *
-	rm -rf $@.tmptar
-	encode_crc $@.new $@
-	rm -f $@.new
-endef
-
 # Prepend the image header and the second stage loader of the SnapGear SG5x0 boards.
 # Fails if the result does not fit into the space reserved for the kernel.
 define Build/sg5x0-loader
@@ -104,14 +93,18 @@ TARGET_DEVICES += dlink_dsm_g600_a
 define Device/freecom_fsg_3
 	DEVICE_VENDOR := Freecom
 	DEVICE_MODEL := FSG-3
-	DEVICE_PACKAGES := ixp4xx-microcode-ethernet kmod-rtc-isl1208 kmod-ath5k wpad-basic-mbedtls
+	DEVICE_PACKAGES := ixp4xx-microcode-ethernet kmod-rtc-isl1208 \
+		kmod-hwmon-w83781d kmod-ath5k wpad-basic-mbedtls
 	# Only 4 MB of Flash so not building by default
 	DEFAULT := n
 	DEVICE_DTS := intel-ixp42x-freecom-fsg-3
 	KERNEL := kernel-bin | append-dtb
-	IMAGES := factory.bin
-	# This has to boot from harddisk so just append the kernel
-	IMAGE/factory.bin := append-kernel | freecom-image
+	# The kernel takes all of the Flash between RedBoot and its config, the
+	# root file system goes on a SATA or USB disk
+	KERNEL_SIZE := 3584k
+	IMAGES := kernel.bin rootfs.bin.gz
+	IMAGE/kernel.bin := append-kernel | pad-to $$$$(KERNEL_SIZE) | \
+		check-size $$$$(KERNEL_SIZE)
 endef
 TARGET_DEVICES += freecom_fsg_3
 

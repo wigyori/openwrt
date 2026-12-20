@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Sun, 20 Dec 2026 14:03:00 +0100
+Subject: [PATCH] ARM: dts: ixp4xx: Fix the SYNC button polarity on the Freecom
+ FSG-3
+
+GPIO 4 reads high while the button is not pressed, and the old board file
+used a low level interrupt for it. As active high the button counts as
+always pressed.
+
+Fixes: f2841e3ab175 ("ARM: dts: ixp4xx: Add a devicetree for Freecom FSG-3")
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts b/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
+index 97f8100..d760984 100644
+--- a/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
++++ b/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
+@@ -40,7 +40,7 @@
+ 			/* Closest approximation of what the key should do */
+ 			linux,code = <KEY_CONNECT>;
+ 			label = "sync";
+-			gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
++			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+ 		};
+ 		button-reset {
+ 			wakeup-source;
+-- 
+2.39.5
+

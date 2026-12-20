@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Sun, 20 Dec 2026 13:17:17 +0100
+Subject: [PATCH] ARM: dts: ixp4xx: Fix the LEDs of the Freecom FSG-3
+
+The LEDs of the FSG-3 sit on a 16-bit latch at CS2. The device tree
+describes it as a syscon with register-bit-led children, which does not
+match the hardware:
+
+- The latch is write-only. Reading it returns data unrelated to its
+  contents, so the read-modify-write cycles of the syscon LED driver
+  write random values to the other LEDs.
+- The LEDs are active low.
+- The bit masks of the USB, SYNC and RING LEDs are wrong, and SATA and
+  USB share one.
+
+Describe the latch as a memory mapped GPIO controller, whose driver keeps
+the output value in memory, and use gpio-leds. The bits and the polarity
+are those of the old leds-fsg driver.
+
+Fixes: f2841e3ab175 ("ARM: dts: ixp4xx: Add a devicetree for Freecom FSG-3")
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ .../intel/ixp/intel-ixp42x-freecom-fsg-3.dts  | 99 ++++++++-----------
+ 1 file changed, 42 insertions(+), 57 deletions(-)
+
+diff --git a/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts b/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
+index 73d3c11..4319432 100644
+--- a/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
++++ b/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
+@@ -57,6 +57,36 @@
+ 		};
+ 	};
+ 
++	leds {
++		compatible = "gpio-leds";
++
++		led-wlan {
++			label = "fsg:blue:wlan";
++			gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
++		};
++		led-wan {
++			label = "fsg:blue:wan";
++			gpios = <&gpio1 1 GPIO_ACTIVE_LOW>;
++		};
++		led-sata {
++			label = "fsg:blue:sata";
++			gpios = <&gpio1 2 GPIO_ACTIVE_LOW>;
++			linux,default-trigger = "disk-activity";
++		};
++		led-usb {
++			label = "fsg:blue:usb";
++			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
++		};
++		led-ring {
++			label = "fsg:blue:ring";
++			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
++		};
++		led-sync {
++			label = "fsg:blue:sync";
++			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
++		};
++	};
++
+ 	i2c {
+ 		compatible = "i2c-gpio";
+ 		sda-gpios = <&gpio0 12 (GPIO_ACTIVE_HIGH|GPIO_OPEN_DRAIN)>;
+@@ -98,63 +128,18 @@
+ 				};
+ 			};
+ 
+-			/* Small syscon with some LEDs at CS2 */
+-			syscon@2,0 {
+-				compatible = "freecom,fsg-cs2-system-controller", "syscon";
+-				reg = <2 0x0 0x200>;
+-				reg-io-width = <2>;
+-				#address-cells = <1>;
+-				#size-cells = <1>;
+-				ranges = <2 0x0 0x0 0x200>;
+-
+-				led@0,0 {
+-					compatible = "register-bit-led";
+-					reg = <0x00 0x02>;
+-					mask = <0x01>;
+-					label = "fsg:blue:wlan";
+-					linux,default-trigger = "wlan";
+-					default-state = "on";
+-				};
+-				led@0,1 {
+-					compatible = "register-bit-led";
+-					reg = <0x00 0x02>;
+-					mask = <0x02>;
+-					label = "fsg:blue:wan";
+-					linux,default-trigger = "";
+-					default-state = "on";
+-				};
+-				led@0,2 {
+-					compatible = "register-bit-led";
+-					reg = <0x00 0x02>;
+-					mask = <0x04>;
+-					label = "fsg:blue:sata";
+-					linux,default-trigger = "";
+-					default-state = "on";
+-				};
+-				led@0,3 {
+-					compatible = "register-bit-led";
+-					reg = <0x00 0x02>;
+-					mask = <0x04>;
+-					label = "fsg:blue:usb";
+-					linux,default-trigger = "";
+-					default-state = "on";
+-				};
+-				led@0,4 {
+-					compatible = "register-bit-led";
+-					reg = <0x00 0x02>;
+-					mask = <0x08>;
+-					label = "fsg:blue:sync";
+-					linux,default-trigger = "";
+-					default-state = "on";
+-				};
+-				led@0,5 {
+-					compatible = "register-bit-led";
+-					reg = <0x00 0x02>;
+-					mask = <0x10>;
+-					label = "fsg:blue:ring";
+-					linux,default-trigger = "";
+-					default-state = "on";
+-				};
++			/*
++			 * 16-bit write-only latch with the LEDs at CS2. Reading it
++			 * returns no useful data.
++			 */
++			gpio1: gpio@2,0 {
++				compatible = "intel,ixp4xx-expansion-bus-mmio-gpio";
++				gpio-controller;
++				#gpio-cells = <2>;
++				big-endian;
++				reg = <2 0x00000000 0x2>;
++				reg-names = "dat";
++				intel,ixp4xx-eb-write-enable = <1>;
+ 			};
+ 		};
+ 
+-- 
+2.39.5
+

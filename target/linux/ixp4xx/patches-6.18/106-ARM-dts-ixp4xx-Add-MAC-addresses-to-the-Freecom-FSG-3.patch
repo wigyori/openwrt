@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zoltan HERPAI <wigyori@uid0.hu>
+Date: Sun, 20 Dec 2026 13:17:17 +0100
+Subject: [PATCH] ARM: dts: ixp4xx: Add MAC addresses to the Freecom FSG-3
+
+RedBoot stores the MAC addresses of both Ethernet ports in its
+configuration partition. Describe them as NVMEM cells and use them for
+the Ethernet controllers, as the old board file did.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
+---
+ .../intel/ixp/intel-ixp42x-freecom-fsg-3.dts  | 24 +++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts b/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
+index 4319432..97f8100 100644
+--- a/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
++++ b/arch/arm/boot/dts/intel/ixp/intel-ixp42x-freecom-fsg-3.dts
+@@ -125,6 +125,26 @@
+ 					compatible = "redboot-fis";
+ 					/* Eraseblock at 0x3e0000 */
+ 					fis-index-block = <0x1f>;
++
++					partition-redboot-config {
++						label = "RedBoot config";
++
++						nvmem-layout {
++							compatible = "fixed-layout";
++							#address-cells = <1>;
++							#size-cells = <1>;
++
++							/* npe_eth0_esa */
++							macaddr_eth0: macaddr@422 {
++								reg = <0x422 0x6>;
++							};
++
++							/* npe_eth1_esa */
++							macaddr_eth1: macaddr@43b {
++								reg = <0x43b 0x6>;
++							};
++						};
++					};
+ 				};
+ 			};
+ 
+@@ -177,6 +197,8 @@
+ 			queue-txready = <&qmgr 20>;
+ 			phy-mode = "rgmii";
+ 			phy-handle = <&phy5>;
++			nvmem-cells = <&macaddr_eth0>;
++			nvmem-cell-names = "mac-address";
+ 
+ 			mdio {
+ 				#address-cells = <1>;
+@@ -199,6 +221,8 @@
+ 			queue-txready = <&qmgr 21>;
+ 			phy-mode = "rgmii";
+ 			phy-handle = <&phy4>;
++			nvmem-cells = <&macaddr_eth1>;
++			nvmem-cell-names = "mac-address";
+ 		};
+ 	};
+ };
+-- 
+2.39.5
+
